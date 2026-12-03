@@ -262,7 +262,8 @@ start:
 | `1: bra 1b` | `1: b 1b` | Infinite loop |
 
 - **Leading `_` in symbol names:** The H8 gcc adds `_` to C function names (`main` → `_main`); the Arm gcc does not. That's why the book's `vector.c` refers to `start` while its `startup.s` defines `_start`.
-- **Two instructions for SP:** Arm instructions are fixed-length and can't embed a 32-bit value, so it is loaded into `r0` first.
+- **Two instructions for SP:** A Thumb-2 instruction (16 or 32 bits long) can't hold an arbitrary 32-bit value, so `ldr r0, =0x20082000` is used first. It is a pseudo-instruction: the assembler places the value in a nearby literal pool and loads it from there.
+- **SP is already set at reset:** On Cortex-M, the CPU loads the initial SP from entry 0 of the vector table at reset, so setting SP again here isn't strictly needed. It is kept to match the structure of the book's `startup.s`.
 - **`.thumb_func`:** Without it, the Thumb bit isn't set in the vector table and the CPU faults right after reset.
 - **`jsr` vs `bl`:** H8 `jsr` pushes the return address onto the stack; Arm `bl` stores it in the `lr` register.
 - **No `.data`/`.bss` initialization yet:** Same as the book's step 1. It will be added in step 3.
@@ -594,11 +595,13 @@ make image      # builds kzload.uf2
 | GP1 (pin 2, RX) | TX |
 | GND (pin 3) | GND |
 
-4. Find your adapter with `ls /dev/tty.usb*`, then open a terminal. You should see `Hello World!`.
+4. Find your adapter with `ls /dev/cu.usb*`, then open a terminal. You should see `Hello World!`.
 
 ```sh
-minicom -D /dev/tty.usbserial-XXXX -b 115200
+minicom -D /dev/cu.usbserial-XXXX -b 115200
 ```
+
+> On macOS, use the `/dev/cu.*` device rather than `/dev/tty.*`. The `tty.*` device waits for the DCD (carrier detect) signal and may not open.
 # Step 2
 
 ## Accessing Controller Registers Through a Struct (List 2.1)
@@ -635,7 +638,7 @@ uart->dr = 0x01;  /* write to the data register (transmit) */
 What stays the same as the book: marking registers `volatile`, pointing a struct pointer at a fixed address, and accessing registers with `->`.
 
 - **Initialization first:** On the RP2350, the UART registers can only be used after `board_init()` (step 1) has set up the clock, released the UART from reset, and routed GP0/GP1. Writes made before that have no effect.
-- **Tip: checking the layout:** A missing padding member silently shifts every register after it. A compile-time check catches this. `__builtin_offsetof` works even with `-nostdinc`:
+- **Tip: checking the layout:** A missing padding member silently shifts every register after it. This project's `serial.c` doesn't include such a check, but you can add a compile-time check like the following below the struct definition. `__builtin_offsetof` works even with `-nostdinc`:
 
 ```c
 _Static_assert(__builtin_offsetof(struct rp2350_uart, fr)   == 0x18, "fr offset");
@@ -695,13 +698,7 @@ The registers that play the same roles as the book's SCI registers:
 
 ### Register definitions (from `serial.c`)
 
-These registers are defined as a struct near the top of `serial.c`, like the book's `struct h8_3069f_sci`. The base addresses come from `rp2350.h`.
-
-```c
-/* rp2350.h */
-#define UART0_BASE 0x40070000UL
-#define UART1_BASE 0x40078000UL
-```
+These registers are defined as a struct near the top of `serial.c`, like the book's `struct h8_3069f_sci`. The base addresses `UART0_BASE` (`0x40070000`) and `UART1_BASE` (`0x40078000`) are defined in [`rp2350.h`](01/bootload/rp2350.h).
 
 ```c
 /* serial.c */

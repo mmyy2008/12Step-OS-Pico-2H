@@ -1,0 +1,5 @@
+*.o
+kzload
+kzload.elf
+kzload.uf2
+.DS_Store
