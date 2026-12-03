@@ -1038,6 +1038,227 @@ The book explains how the CPU finds the first instruction: through the **reset v
 
 This step covered the serial driver, added library functions, and explained startup. One problem remains: **static (global) variables can't be written yet.** Automatic (local) variables live on the stack in SRAM, so they work. But `.data` and `.bss` are still placed in flash by `ld.scr` (same as the book), so writes to global and static variables don't work as expected. Step 3 fixes this.
 
+# Step 3: Reading and Writing Static Variables
+
+## Memory Layout (Section 3.1)
+
+### Writing a static variable (3.1.1)
+
+The book starts with an experiment: define a global variable with an initial value, change it, and print it before and after. On the Pico 2 H, the experiment looks like this (temporary change to `02/bootload/main.c`; put it back afterwards):
+
+```c
+#include "defines.h"
+#include "board.h"
+#include "serial.h"
+#include "lib.h"
+
+volatile int value = 10;   /* Global variable with an initial value */
+
+int main(void)
+{
+  board_init();
+  serial_init(SERIAL_DEFAULT_DEVICE);
+
+  puts("Hello World!\n");
+
+  putxval(value, 0); puts("\n");   /* Print value */
+  value = 20;                      /* Change it to 20 */
+  putxval(value, 0); puts("\n");   /* Print it again */
+
+  while (1)
+    ;
+
+  return 0;
+}
+```
+
+If the program worked as written, it would print `a` and then `14` (hex for 10 and 20). Like the book, the second value doesn't change as expected, because `value` is placed in flash (see 3.1.6).
+
+- **Cache:** As the book's footnote says, a CPU with a cache can make a write look like it worked. The RP2350 reads flash through the XIP cache, so the exact output may depend on the cache. Either way, the value is not really stored in flash.
+
+### Memory map: H8/3069F vs Pico 2 H (3.1.2)
+
+Both chips put ROM and RAM at fixed addresses. The Pico 2 H has much more of both (see the memory map at the top of this README).
+
+| | H8/3069F (book, Figure 3.1) | Pico 2 H (RP2350) |
+|---|---|---|
+| Interrupt vectors | `0x000000`–`0x0000ff` (start of ROM) | Start of flash, `0x10000000` (placed by `ld.scr`) |
+| ROM (flash) | `0x000000`–`0x07ffff`, internal 512KB | `0x10000000`–, external 4MB |
+| RAM | `0xffbf20`–`0xffff1f`, internal 16KB | `0x20000000`–`0x20081fff`, 520KB |
+| I/O registers | `0xffff20`–`0xffffe9` | `0x40000000`– (UART0 at `0x40070000`, etc.) |
+| Boot ROM | None | `0x00000000`–, 32KB |
+
+### Memory regions (3.1.3)
+
+A program in memory is split into regions. This is the same on the H8 and on Arm:
+
+| Region | Contents | ELF section |
+|---|---|---|
+| Text | Machine code the CPU executes | `.text` |
+| Data | Static variables **with** an initial value | `.data` |
+| BSS | Static variables **without** an initial value (cleared to zero) | `.bss` |
+
+| Kind of variable | Example | Placed in |
+|---|---|---|
+| Global or `static`, with an initial value | `int a = 1;` | Data (`.data`) |
+| Global or `static`, no initial value | `int a;` | BSS (`.bss`) |
+| Local (automatic) variable | `int a;` inside a function | Stack |
+| Function body | `int func() { ... }` | Text (`.text`) |
+
+- **BSS has no contents in the file:** The executable only records the size of `.bss`. The memory is reserved and cleared to zero when the program starts.
+- **`const` and string literals:** These go to `.rodata` (read-only data), which is fine to keep in flash.
+
+### Sections (3.1.4)
+
+The executable file (ELF) is also divided into **sections** that match these regions. The book uses `readelf` to look inside. macOS doesn't come with `readelf`, but the Arm toolchain includes `arm-none-eabi-readelf`:
+
+```sh
+cd 02/bootload
+make
+arm-none-eabi-readelf -a kzload.elf
+```
+
+Use `kzload.elf`, not `kzload`: the Makefile strips symbol information from `kzload`.
+
+Excerpt of the output for step 2:
+
+```
+ELF Header:
+  Class:                             ELF32
+  Data:                              2's complement, little endian
+  Machine:                           ARM
+  Entry point address:               0x1000001d
+
+Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 1] .vectors          PROGBITS        10000000 001000 000008 00  WA  0   0  4
+  [ 2] .text             PROGBITS        10000008 001008 000254 00  AX  0   0  4
+  [ 3] .text.startup     PROGBITS        1000025c 00125c 00003c 00  AX  0   0  4
+  [ 4] .rodata           PROGBITS        10000298 001298 000027 00   A  0   0  4
+
+Program Headers:
+  Type           Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align
+  LOAD           0x001000 0x10000000 0x10000000 0x002bf 0x002bf RWE 0x1000
+
+Symbol table '.symtab':
+   Num:    Value  Size Type    Bind   Vis      Ndx Name
+    31: 10000298     8 OBJECT  LOCAL  DEFAULT    4 regs
+    41: 1000025d    60 FUNC    GLOBAL DEFAULT    3 main
+    43: 10000191    28 FUNC    GLOBAL DEFAULT    2 putc
+    48: 10000000     8 OBJECT  GLOBAL DEFAULT    1 vectors
+```
+
+| | Book (H8, List 3.3) | Pico 2 H |
+|---|---|---|
+| Byte order | Big endian | Little endian |
+| `.text` address | `0x00000100` | `0x10000008` (right after `.vectors`) |
+| Symbol names | `_main`, `_regs` (leading `_`) | `main`, `regs` |
+| Function addresses | Even | Odd (`main` = `0x1000025d`): the Thumb bit is set |
+| `regs[]` | `.data` section | `.rodata` section (see 3.1.6) |
+| `main` | `.text` | `.text.startup`: gcc puts `main` in its own section with `-Os` |
+
+All of these addresses are in flash, so like the book, the program runs from ROM (flash).
+
+### Where variables live (3.1.5)
+
+A variable is just a name for a place in memory. There are two ways to allocate that place:
+
+- **Automatic variables** are allocated on the stack.
+- **Static variables** are allocated in the static area (`.data` or `.bss`).
+
+Automatic variables work fine already: `startup.s` (and the vector table) set the stack pointer to `0x20082000`, the end of SRAM.
+
+### The problem with static variables (3.1.6)
+
+In the book, `regs[]` in `serial.c` is in `.data`, which is in ROM. Any code that writes to it would be trying to write to ROM.
+
+In the Pico 2 H build, `regs[]` ended up in `.rodata`: gcc noticed that this `static` array is never written and treated it as read-only. Either way it is in flash, so it can be read but not written. With the experiment in 3.1.1, `value` goes into `.data`, also in flash:
+
+```
+  [ 4] .rodata           PROGBITS        100002a0 0012a0 000027 00   A  0   0  4
+  [ 5] .data             PROGBITS        100002c8 0012c8 000004 00  WA  0   0  4
+    53: 100002c8     4 OBJECT  GLOBAL DEFAULT    5 value
+```
+
+### The linker script (3.1.7)
+
+Where each section goes is decided at link time by the linker script, `ld.scr`. Here is how the step 1–2 script places things:
+
+| Line in `ld.scr` | Meaning |
+|---|---|
+| `. = 0x10000000;` | Set the **location counter** (`.`, the current address) to the start of flash |
+| `.vectors : { vector.o(.vectors) }` | Create `.vectors` from `vector.o`'s `.vectors` section, at `0x10000000` |
+| `.text : { vector.o(.embedded_block) *(.text) }` | Then the IMAGE_DEF block and all machine code |
+| `.rodata : { *(.strings) *(.rodata) *(.rodata.*) }` | Then read-only data such as string literals |
+
+After each section is placed, the location counter moves forward by its size, so the sections are packed one after another.
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| Start address | `. = 0x0;` | `. = 0x10000000;` |
+| Vectors | `vector.o(.data)` | `vector.o(.vectors)` |
+| Added | — | `vector.o(.embedded_block)` (IMAGE_DEF) |
+
+`.vectors`, `.text`, and `.rodata` never change while the program runs, so keeping them in flash is fine.
+
+### Where static variables end up (3.1.8)
+
+The problem is `.data` and `.bss`. They come right after `.rodata`, so they also land in flash, and their values can't be changed.
+
+The book then tries moving the location counter to RAM before `.data`. The Pico 2 H version:
+
+```ld
+	.rodata : {
+		*(.strings)
+		*(.rodata)
+		*(.rodata.*)
+	}
+
+	. = 0x20000000;		/* Move the location counter to SRAM */
+
+	.data : {
+		*(.data)
+	}
+```
+
+Now `value` is in SRAM, and the program header shows a second segment there:
+
+```
+  [ 5] .data             PROGBITS        20000000 002000 000004 00  WA  0   0  4
+  Type           Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align
+  LOAD           0x001000 0x10000000 0x10000000 0x002c7 0x002c7 RWE 0x1000
+  LOAD           0x002000 0x20000000 0x20000000 0x00004 0x00004 RW  0x1000
+```
+
+But this doesn't work either. The initial value (`10`) now has to be written straight into SRAM. Flashing only stores data in flash, and SRAM loses its contents when the power is turned off, so nothing guarantees that `value` starts at 10.
+
+| Where the variable is | Problem |
+|---|---|
+| Flash (ROM) | Can't be written |
+| SRAM | The initial value is lost when the power is off |
+
+### What's needed to write static variables (3.1.9)
+
+To make static variables writable, the program needs to:
+
+1. Keep the initial values in flash (written when the program is flashed)
+2. At startup, copy the initial values from flash to SRAM
+3. Access the variables at their SRAM addresses
+
+So a variable needs **two addresses**: where its initial value is stored, and where the program accesses it.
+
+| Term | Also called | Meaning | Pico 2 H |
+|---|---|---|---|
+| Physical address (PA) | Load address, LMA | Where the initial value is stored | Flash (`0x10000000`–) |
+| Virtual address (VA) | Logical address, link address, VMA | Where the program reads and writes the variable | SRAM (`0x20000000`–) |
+
+Like the book, this README uses `PA` and `VA` to match the `PhysAddr` and `VirtAddr` columns in `readelf`'s **Program Headers**. Making these two different is called "VA ≠ PA" (or "VMA ≠ LMA"). In every build so far, `VirtAddr` and `PhysAddr` are the same.
+
+- **Sections vs segments:** Sections are what the linker uses to group code and data. **Segments** (the Program Headers) are what a **loader** uses to put the program into memory at run time.
+- **The loader on the Pico 2 H:** There is no explicit loader yet. Writing the program to flash plays that role: `picotool` and the boot ROM here, `h8write` in the book.
+
+Section 3.2 makes VA ≠ PA in the linker script and adds the copy from flash to SRAM at startup.
+
 ## Making Static Variables Writable (Section 3.2)
 
 Now the program gets "VA ≠ PA": a linker script that gives `.data` and `.bss` an SRAM address (VA) and a flash address (PA), plus a copy from flash to SRAM at startup.
