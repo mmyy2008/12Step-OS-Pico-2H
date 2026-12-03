@@ -733,3 +733,116 @@ static struct {
 | Base addresses | `H8_3069F_SCI0`–`SCI2` macros in `serial.c` | `UART0_BASE`, `UART1_BASE` in `rp2350.h` |
 | Struct | `struct h8_3069f_sci` (7 × `uint8`) | `struct rp2350_uart` (`uint32` + padding) |
 | Device table | `regs[]` with 3 entries | `regs[]` with 2 entries |
+
+## Mode Register (Section 2.2.2)
+
+In the book, SMR (serial mode register) sets the frame format: data bits, parity, and stop bits. On the RP2350, the same job is done by **UARTLCR_H** (line control register).
+
+| SMR bit (H8) | Meaning | RP2350 UARTLCR_H |
+|---|---|---|
+| 0, 1: CKS0, CKS1 | Clock select (divider) | None (baud rate is set only by UARTIBRD/UARTFBRD) |
+| 2: MP | Multiprocessor mode | None |
+| 3: STOP | Stop bits: 0 = 1 bit, 1 = 2 bits | bit 3: STP2 (same meaning) |
+| 4: O/E | Parity type: 0 = even, 1 = odd | bit 2: EPS (**1 = even**, 0 = odd: reversed) |
+| 5: PE | Parity enable | bit 1: PEN |
+| 6: CHR | Data bits: 0 = 8 bits, 1 = 7 bits | bits 5–6: WLEN (`3` = 8 bits, `2` = 7 bits) |
+| 7: C/A | 0 = async, 1 = clocked sync | None (async only) |
+| — | — | bit 4: FEN (FIFO enable) |
+
+```c
+/* serial.c */
+#define UART_LCR_H_WLEN_8 (3UL << 5)
+#define UART_LCR_H_FEN    (1UL << 4)
+```
+
+Like the book, this port uses 8 data bits, no parity, and 1 stop bit (8N1), the common setting today.
+
+| | Book (H8 SCI) | Pico 2 H (RP2350 UART) |
+|---|---|---|
+| 8N1 | `smr = 0` | `lcr_h = UART_LCR_H_WLEN_8 \| UART_LCR_H_FEN` |
+| 7 bits, even parity, 2 stop bits | `smr = CHR \| PE \| STOP` | `lcr_h = (2UL << 5) \| PEN \| EPS \| STP2` |
+
+- **Zero is not 8N1:** With the SCI, writing 0 gives 8N1. With the PL011, WLEN = 0 means **5 data bits**, so WLEN must be set to 8 bits explicitly.
+- **Parity type is reversed:** SMR's O/E bit selects odd parity with 1; UARTLCR_H's EPS bit selects even parity with 1.
+- **FIFO:** The SCI has no FIFO. FEN turns on the 32-byte TX/RX FIFOs, so `serial_send_byte()` only waits when the FIFO is full.
+- **Also latches the baud rate:** Writing UARTLCR_H is what makes the UARTIBRD/UARTFBRD values take effect (see 2.2.4).
+
+## Control Register (Section 2.2.3)
+
+In the book, SCR (serial control register) turns TX/RX and their interrupts on and off. On the RP2350, these jobs are split between two registers: **UARTCR** (control) and **UARTIMSC** (interrupt mask).
+
+| SCR bit (H8) | Meaning | RP2350 UART |
+|---|---|---|
+| 0, 1: CKE0, CKE1 | Clock enable | None (async only, clocked from `clk_peri`) |
+| 4: RE | Receive enable | UARTCR bit 9: RXE |
+| 5: TE | Transmit enable | UARTCR bit 8: TXE |
+| 6: RIE | Receive interrupt enable | UARTIMSC bit 4: RXIM |
+| 7: TIE | Transmit interrupt enable | UARTIMSC bit 5: TXIM |
+| — | — | UARTCR bit 0: UARTEN (enables the whole UART) |
+
+```c
+/* serial.c */
+#define UART_CR_UARTEN (1UL << 0)
+#define UART_CR_TXE    (1UL << 8)
+#define UART_CR_RXE    (1UL << 9)
+```
+
+`serial_init()` follows the same rule as the book: **configure the controller while it is disabled, and enable it last.**
+
+```c
+uart->cr = 0;                                     /* Disable first */
+uart->ibrd = ibrd;                                /* Baud rate (2.2.4) */
+uart->fbrd = fbrd;
+uart->lcr_h = UART_LCR_H_WLEN_8 | UART_LCR_H_FEN; /* 8N1, FIFO on */
+uart->imsc = 0;                                   /* No interrupts */
+uart->cr = UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE; /* Enable last */
+```
+
+| | Book (H8 SCI) | Pico 2 H (RP2350 UART) |
+|---|---|---|
+| Disable | `scr = 0` | `cr = 0` |
+| Interrupts off | Part of `scr = 0` | `imsc = 0` (separate register) |
+| Enable | `scr = RE \| TE` | `cr = UARTEN \| TXE \| RXE` |
+| Clear status | `ssr = 0` | Not needed |
+
+- **UARTEN:** Besides TXE and RXE, the PL011 has a master enable bit. Nothing is sent or received unless UARTEN is also set.
+- **Interrupts:** The book doesn't use serial interrupts until step 7. UARTIMSC is set to 0 here and the interrupt bits will be defined in step 7.
+
+## Baud Rate Register (Section 2.2.4)
+
+In the book, BRR sets the baud rate with a single value (64 for 9600 bps at 20MHz, taken from the table in the H8 manual). The RP2350 UART uses a divisor with an integer part and a fractional part:
+
+```
+Divisor = UART clock / (16 × baud rate) = UARTIBRD + UARTFBRD / 64
+```
+
+With `clk_peri` = 12MHz (set in `board.c`):
+
+| Baud rate | Divisor | UARTIBRD | UARTFBRD | Error |
+|---|---|---|---|---|
+| 9600 bps | 78.125 | 78 | 8 | 0% |
+| 115200 bps | 6.510... | 6 | 33 | about 0.08% |
+
+Instead of a fixed value, `serial_init()` computes the divisor from `UART_CLK_HZ` and `UART_BAUD`:
+
+```c
+#define UART_CLK_HZ 12000000UL  /* clk_peri (see board.c) */
+#define UART_BAUD   115200UL    /* The book uses 9600; change here if you like */
+
+/* Baud divisor = UART_CLK / (16 * baud), fraction in 1/64 units */
+uint32 div = (8 * UART_CLK_HZ) / UART_BAUD;  /* = divisor * 128 */
+uint32 ibrd = div >> 7;
+uint32 fbrd = ((div & 0x7f) + 1) / 2;        /* round to nearest 1/64 */
+```
+
+| | Book (H8 SCI) | Pico 2 H (RP2350 UART) |
+|---|---|---|
+| Register | BRR (1 byte) | UARTIBRD (16-bit) + UARTFBRD (6-bit) |
+| Clock | 20MHz system clock | `clk_peri` = 12MHz |
+| Clock divider | SMR bits 0–1 (set to 1/1) | None |
+| How the value is chosen | Looked up in the manual's table | Computed at runtime |
+| Baud rate | 9600 bps | 115200 bps |
+
+- **Why 115200 bps works:** The book stays at 9600 bps because higher rates can be unreliable with the H8's limited SCI clock. The fractional divisor keeps the error at about 0.08% even at 115200 bps with a 12MHz clock.
+- **Write order matters:** UARTIBRD and UARTFBRD take effect only when UARTLCR_H is written afterwards, so `serial_init()` writes them before `lcr_h`.
+- **If the clock changes:** When a later step uses the PLL to raise `clk_peri`, only `UART_CLK_HZ` needs to change.
