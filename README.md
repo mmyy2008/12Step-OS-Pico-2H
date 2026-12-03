@@ -1037,3 +1037,327 @@ The book explains how the CPU finds the first instruction: through the **reset v
 ## Summary 
 
 This step covered the serial driver, added library functions, and explained startup. One problem remains: **static (global) variables can't be written yet.** Automatic (local) variables live on the stack in SRAM, so they work. But `.data` and `.bss` are still placed in flash by `ld.scr` (same as the book), so writes to global and static variables don't work as expected. Step 3 fixes this.
+
+## Making Static Variables Writable (Section 3.2)
+
+Now the program gets "VA ≠ PA": a linker script that gives `.data` and `.bss` an SRAM address (VA) and a flash address (PA), plus a copy from flash to SRAM at startup.
+
+**Files changed:** [`ld.scr`](03/bootload/ld.scr), [`main.c`](03/bootload/main.c), [`startup.s`](03/bootload/startup.s), [`vector.c`](03/bootload/vector.c)
+(The book changes `ld.scr`, `main.c`, and `startup.s`. `vector.c` is an extra change for the Pico 2 H; see 3.2.3. The other files in [`03/bootload`](03/bootload) are the same as step 2.)
+
+### Linker script changes (3.2.1)
+
+```ld
+OUTPUT_FORMAT("elf32-littlearm")
+OUTPUT_ARCH(arm)
+ENTRY(start)
+
+MEMORY
+{
+	romall(rx)	: o = 0x10000000, l = 0x400000 /* 4MB (external flash) */
+	vectors(r)	: o = 0x10000000, l = 0x000100 /* top of flash */
+	rom(rx)		: o = 0x10000100, l = 0x3fff00
+
+	ramall(rwx)	: o = 0x20000000, l = 0x082000 /* 520KB (SRAM) */
+	data(rwx)	: o = 0x20080000, l = 0x001000
+	stack(rw)	: o = 0x20082000, l = 0x000000 /* end of SRAM */
+}
+
+SECTIONS
+{
+	.vectors : {
+		vector.o(.vectors)
+		vector.o(.embedded_block)
+	} > vectors
+
+	.text : {
+		text_start = . ;
+		*(.text)
+		*(.text.*)
+		etext = . ;
+	} > rom
+
+	.rodata : {
+		rodata_start = . ;
+		*(.strings)
+		*(.rodata)
+		*(.rodata.*)
+		. = ALIGN(4);
+		erodata = . ;
+	} > rom
+
+	.data : {
+		data_start = . ;
+		*(.data)
+		*(.data.*)
+		edata = . ;
+	} > data AT> rom
+
+	.bss : {
+		bss_start = . ;
+		*(.bss)
+		*(.bss.*)
+		*(COMMON)
+		ebss = . ;
+	} > data AT> rom
+
+	. = ALIGN(4);
+	end = . ;
+
+	.stack : {
+		_stack = . ;
+	} > stack
+}
+```
+
+#### MEMORY: defining memory regions
+
+The new `MEMORY` command names regions of memory. `o` is the start address (origin) and `l` is the size (length). The letters in parentheses are attributes: `r` read, `w` write, `x` execute.
+
+| Region | Book (H8) | Pico 2 H | Meaning |
+|---|---|---|---|
+| `romall` | `0x000000`, 512KB | `0x10000000`, 4MB | All of ROM (flash) |
+| `vectors` | `0x000000`, 256 bytes | `0x10000000`, 256 bytes | Vector table at the top of ROM |
+| `rom` | `0x000100`– | `0x10000100`– | The rest of ROM, for code and read-only data |
+| `ramall` | `0xffbf20`, 16KB | `0x20000000`, 520KB | All of RAM |
+| `data` | `0xfffc20`, `0x300` bytes | `0x20080000`, 4KB | Static variables (`.data`, `.bss`) |
+| `stack` | `0xffff00` | `0x20082000` (end of SRAM) | Initial stack pointer |
+
+Regions can overlap: `vectors` and `rom` are parts of `romall`, and `data` and `stack` are near the end of `ramall`. The names make the purpose of each address range clear.
+
+On the Pico 2 H, SRAM is used like this:
+
+| Address | Use |
+|---|---|
+| `0x20000000`–`0x2007ffff` | Free (the OS will be loaded here from step 4) |
+| `0x20080000`–`0x20080fff` | `data` region: kzload's static variables |
+| `0x20081000`–`0x20081fff` | Stack (grows down from `0x20082000`) |
+
+#### SECTIONS: placing sections in regions
+
+`> region` at the end of a section puts it in that region:
+
+| Section | Placement | VA | PA |
+|---|---|---|---|
+| `.vectors` | `> vectors` | Flash | Flash |
+| `.text` | `> rom` | Flash | Flash |
+| `.rodata` | `> rom` | Flash | Flash |
+| `.data` | `> data AT> rom` | **SRAM** | **Flash** |
+| `.bss` | `> data AT> rom` | **SRAM** | (no contents) |
+
+`> data AT> rom` is the key: the linker generates code that reads and writes `.data` at its SRAM address (VA), but stores the initial values in flash (PA), right after `.rodata`.
+
+The `xxx_start = . ;` and `exxx = . ;` lines define **symbols** at the start and end of each section, so the C code can find them (see 3.2.2). `. = ALIGN(4);` rounds the location counter up to a multiple of 4 (4-byte **alignment**).
+
+#### Differences from the book
+
+| | Book (H8) | Pico 2 H | Why |
+|---|---|---|---|
+| Symbol names used from C | `_data_start`, `_edata`, ... | `data_start`, `edata`, ... | The Arm gcc doesn't add `_` to C names, so the names in `ld.scr` must match the C names exactly |
+| Stack symbol | `_stack` | `_stack` | Used from assembly and C as `_stack`, so the name stays the same |
+| `.vectors` | `vector.o(.data)` | `vector.o(.vectors)` and `vector.o(.embedded_block)` | The IMAGE_DEF block moves into `.vectors`, because `rom` now starts at `0x10000100` |
+| `.text` | `*(.text)` | `*(.text)` and `*(.text.*)` | gcc puts `main` in `.text.startup` with `-Os`; this keeps it in `.text` |
+| End of `.rodata` | `_erodata = . ;` | `. = ALIGN(4);` then `erodata = . ;` | `.data` is 4-byte aligned, so its PA is rounded up to a multiple of 4. Aligning `erodata` keeps it equal to the PA of `.data`, which the copy in 3.2.2 relies on |
+
+### Copying static variables (3.2.2)
+
+The linker script alone isn't enough: at startup, the initial values must be copied from flash to SRAM. `main.c` gets an `init()` function for this:
+
+```c
+#include "defines.h"
+#include "board.h"
+#include "serial.h"
+#include "lib.h"
+
+static int init(void)
+{
+  /* Symbols defined in the linker script */
+  extern int erodata, data_start, edata, bss_start, ebss;
+
+  /*
+   * Initialize the data and BSS areas.
+   * Global variables are not initialized until this is done.
+   */
+  memcpy(&data_start, &erodata, (long)&edata - (long)&data_start);
+  memset(&bss_start, 0, (long)&ebss - (long)&bss_start);
+
+  board_init();  /* Added: required only on Pico 2 H */
+
+  /* Initialize the serial device */
+  serial_init(SERIAL_DEFAULT_DEVICE);
+
+  return 0;
+}
+```
+
+```c
+memcpy(&data_start, &erodata, (long)&edata - (long)&data_start);
+memset(&bss_start, 0, (long)&ebss - (long)&bss_start);
+```
+
+| Symbol | Where it points | Pico 2 H value |
+|---|---|---|
+| `erodata` | End of `.rodata` = PA of `.data` (initial values in flash) | `0x100004a8` |
+| `data_start` | Start of `.data` in SRAM (copy destination) | `0x20080000` |
+| `edata` | End of `.data` in SRAM | `0x20080008` |
+| `bss_start` | Start of `.bss` in SRAM | `0x20080008` |
+| `ebss` | End of `.bss` in SRAM | `0x20080010` |
+
+- **Linker symbols in C:** `erodata` and the others aren't defined in any C file; they come from `ld.scr`. Declaring them `extern` and taking their address (`&data_start`) gives the address the symbol points to. Only the address matters, so the `int` type is just a placeholder.
+- **Order matters:** No static variable may be used before `init()` runs: `.data` doesn't have its initial values yet, and `.bss` isn't cleared. That's why `init()` is the first thing `main()` calls.
+- **`board_init()` moves into `init()`:** It runs after the copy, together with `serial_init()`. `serial.c`'s `regs[]` is in `.rodata` (see 3.1.6), but if it were in `.data`, `serial_init()` would have to come after the copy, as in the book.
+
+### Stack pointer setting (3.2.3)
+
+The stack address used to be written directly as a number. Now it comes from the `_stack` symbol in the linker script, so all address definitions are in one place.
+
+```asm
+	.syntax unified
+	.cpu cortex-m33
+	.thumb
+
+	.section .text
+	.global	start
+	.type	start, %function
+	.thumb_func
+start:
+	ldr	r0, =_stack
+	mov	sp, r0
+	bl	main
+1:	b	1b
+```
+
+On the Pico 2 H, the vector table also holds the initial stack pointer (entry 0), so `vector.c` uses the same symbol:
+
+```c
+extern void start(void);
+extern char _stack;        /* Defined in ld.scr (end of SRAM) */
+
+void (*vectors[])(void) __attribute__((section(".vectors"), used)) = {
+  (void (*)(void))&_stack,   /* 0: initial SP (end of SRAM) */
+  start,                   /* 1: Reset */
+};
+```
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| Before | `mov.l #0xffff00,sp` | `ldr r0, =0x20082000` and vector entry `0x20082000` |
+| After | `mov.l #_stack,sp` | `ldr r0, =_stack` and vector entry `&_stack` |
+
+### Sample program for static variables (3.2.4)
+
+`main.c` defines four static variables, prints them, changes them, and prints them again:
+
+```c
+int global_data = 0x10;
+int global_bss;
+static int static_data = 0x20;
+static int static_bss;
+
+static void printval(void)
+{
+  puts("global_data = "); putxval(global_data, 0); puts("\n");
+  puts("global_bss  = "); putxval(global_bss,  0); puts("\n");
+  puts("static_data = "); putxval(static_data, 0); puts("\n");
+  puts("static_bss  = "); putxval(static_bss,  0); puts("\n");
+}
+
+int main(void)
+{
+  init();
+
+  puts("Hello World!\n");
+
+  printval();
+  puts("overwrite variables.\n");
+  global_data = 0x20;
+  global_bss  = 0x30;
+  static_data = 0x40;
+  static_bss  = 0x50;
+  printval();
+
+  while (1)
+    ;
+
+  return 0;
+}
+```
+
+`arm-none-eabi-readelf -a kzload.elf` now shows (excerpt):
+
+```
+Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 1] .vectors          PROGBITS        10000000 001000 00001c 00  WA  0   0  4
+  [ 2] .text             PROGBITS        10000100 001100 00032c 00  AX  0   0  4
+  [ 3] .rodata           PROGBITS        1000042c 00142c 00007c 00   A  0   0  4
+  [ 4] .data             PROGBITS        20080000 002000 000008 00  WA  0   0  4
+  [ 5] .bss              NOBITS          20080008 002008 000008 00  WA  0   0  4
+
+Program Headers:
+  Type           Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align
+  LOAD           0x001000 0x10000000 0x10000000 0x0001c 0x0001c RW  0x1000
+  LOAD           0x001100 0x10000100 0x10000100 0x003a8 0x003a8 R E 0x1000
+  LOAD           0x002000 0x20080000 0x100004a8 0x00008 0x00010 RW  0x1000
+
+Symbol table '.symtab':
+   Num:    Value  Size Type    Bind   Vis      Ndx Name
+    59: 10000100     0 NOTYPE  GLOBAL DEFAULT    2 text_start
+    66: 10000101     0 FUNC    GLOBAL DEFAULT    2 start
+    60: 100002ed    28 FUNC    GLOBAL DEFAULT    2 putc
+    57: 100003b9   116 FUNC    GLOBAL DEFAULT    2 main
+    50: 1000042c     0 NOTYPE  GLOBAL DEFAULT    2 etext
+    45: 1000042c     0 NOTYPE  GLOBAL DEFAULT    3 rodata_start
+    39: 1000042c     8 OBJECT  LOCAL  DEFAULT    3 regs
+    52: 100004a8     0 NOTYPE  GLOBAL DEFAULT    3 erodata
+    62: 20080000     0 NOTYPE  GLOBAL DEFAULT    4 data_start
+    46: 20080000     4 OBJECT  GLOBAL DEFAULT    4 global_data
+    22: 20080004     4 OBJECT  LOCAL  DEFAULT    4 static_data
+    44: 20080008     0 NOTYPE  GLOBAL DEFAULT    4 edata
+    53: 20080008     0 NOTYPE  GLOBAL DEFAULT    5 bss_start
+    47: 20080008     4 OBJECT  GLOBAL DEFAULT    5 global_bss
+    24: 2008000c     4 OBJECT  LOCAL  DEFAULT    5 static_bss
+    64: 20080010     0 NOTYPE  GLOBAL DEFAULT    5 ebss
+    49: 20080010     0 NOTYPE  GLOBAL DEFAULT    5 end
+    69: 20082000     0 NOTYPE  GLOBAL DEFAULT    6 _stack
+```
+
+| Section | Address | Location |
+|---|---|---|
+| `.text` | `0x10000100` | Flash |
+| `.rodata` | `0x1000042c` | Flash |
+| `.data` | `0x20080000` | SRAM |
+| `.bss` | `0x20080008` | SRAM |
+
+- **Three segments:** The first two (vectors, and code + read-only data) have `VirtAddr` = `PhysAddr` in flash. The third is `.data` + `.bss`: `VirtAddr` is in SRAM (`0x20080000`) and `PhysAddr` is in flash (`0x100004a8`, equal to `erodata`). This is "VA ≠ PA".
+- **`FileSiz` ≠ `MemSiz`:** In the third segment, `FileSiz` (`0x8`) is only `.data`, while `MemSiz` (`0x10`) includes `.bss`. `.bss` has no contents in the file; only its size is needed to reserve and clear it.
+- **Variables:** `global_data` and `static_data` (with initial values) are in `.data`; `global_bss` and `static_bss` (without) are in `.bss`. Functions such as `main` and `putc` stay in flash.
+- **`regs[]`:** In the book, `regs[]` moves to RAM along with `.data`. In the Pico 2 H build, it stays in `.rodata` in flash, because gcc treats it as read-only (see 3.1.6).
+- **Stack:** `_stack` is `0x20082000`, the end of SRAM, as defined in `ld.scr`.
+
+## Running the Program (Section 3.3)
+
+```sh
+cd 03/bootload
+make
+make image
+```
+
+Write `kzload.uf2` the same way as before (hold BOOTSEL while plugging in USB, then `make write`) and open the terminal. Variables with initial values start with those values, variables without start at zero, and all of them can be changed:
+
+```
+Hello World!
+global_data = 10
+global_bss  = 0
+static_data = 20
+static_bss  = 0
+overwrite variables.
+global_data = 20
+global_bss  = 30
+static_data = 40
+static_bss  = 50
+```
+
+## Summary
+
+Static variables can now be read and written, so programs finally behave the way they are written in C. On a PC the system takes care of this; in embedded programming, the program has to do it itself. The next step starts building the boot loader.
