@@ -599,3 +599,137 @@ make image      # builds kzload.uf2
 ```sh
 minicom -D /dev/tty.usbserial-XXXX -b 115200
 ```
+# Step 2
+
+## Accessing Controller Registers Through a Struct (List 2.1)
+
+List 2.1 in the book shows how to control a serial controller by reading and writing its registers through a C struct: a struct of `volatile char` members is overlaid on the controller's register address (`0x10000000`, a placeholder used for explanation), and each register is accessed with `serreg->reg1`.
+
+The technique works the same way on the Pico 2 H. In fact, `serial.c` from step 1 already uses it (`struct rp2350_uart`). Only three things differ:
+
+| | Book (List 2.1 / H8 SCI) | Pico 2 H (RP2350 UART) |
+|---|---|---|
+| Base address | `0x10000000` (placeholder) | `UART0_BASE` = `0x40070000` |
+| Register width | 8-bit (`volatile char`) | 32-bit (`volatile uint32`) |
+| Layout | Contiguous (`reg1` ... `reg16`) | Gaps between registers, filled with padding members |
+
+- **Address:** On the RP2350, `0x10000000` happens to be the start of flash (XIP), as shown in the memory map above. Using it as-is would read the flash contents instead of the UART.
+- **Register width:** The H8 SCI registers are 1 byte each and packed back to back, which is what List 2.1 assumes. The RP2350 UART registers are 4 bytes apart. With `char` members, the second register would be at offset 1 instead of 4, so you could not reach the intended register.
+- **Padding:** The RP2350 UART has unused offsets (e.g. `0x08`–`0x14`). Padding members (`_res0`, `_res1`) keep every register at its correct offset.
+
+```c
+struct rp2350_uart {
+  volatile uint32 dr;       /* 0x00 data */
+  volatile uint32 rsr;      /* 0x04 receive status / error clear */
+  volatile uint32 _res0[4]; /* 0x08-0x14 unused (padding) */
+  volatile uint32 fr;       /* 0x18 flags */
+  /* ... */
+};
+
+volatile struct rp2350_uart *uart = (volatile struct rp2350_uart *)UART0_BASE;
+
+c = uart->dr;     /* read from the data register (receive) */
+uart->dr = 0x01;  /* write to the data register (transmit) */
+```
+
+What stays the same as the book: marking registers `volatile`, pointing a struct pointer at a fixed address, and accessing registers with `->`.
+
+- **Initialization first:** On the RP2350, the UART registers can only be used after `board_init()` (step 1) has set up the clock, released the UART from reset, and routed GP0/GP1. Writes made before that have no effect.
+- **Tip: checking the layout:** A missing padding member silently shifts every register after it. A compile-time check catches this. `__builtin_offsetof` works even with `-nostdinc`:
+
+```c
+_Static_assert(__builtin_offsetof(struct rp2350_uart, fr)   == 0x18, "fr offset");
+_Static_assert(__builtin_offsetof(struct rp2350_uart, ibrd) == 0x24, "ibrd offset");
+_Static_assert(__builtin_offsetof(struct rp2350_uart, cr)   == 0x30, "cr offset");
+```
+
+## On-Chip Serial Controller (Section 2.2.1)
+
+### Controlling the UART
+
+The H8/3069F has three on-chip serial controllers called SCI (SCI0–SCI2), and the board's serial connector is wired to SCI1.
+
+The RP2350 has two on-chip UARTs (UART0 and UART1) as its serial controllers. They are Arm PL011 UARTs, a standard design used in many Arm microcontrollers. The Pico 2 H has no serial connector, so this port uses UART0 on GP0 (TX) and GP1 (RX), connected to a PC through a USB-serial adapter. Serial input and output work by controlling UART0.
+
+| | H8/3069F | RP2350 (Pico 2 H) |
+|---|---|---|
+| Serial controllers | SCI × 3 (SCI0–SCI2) | UART × 2 (UART0, UART1) |
+| Used by this project | SCI1 (wired to the serial connector) | UART0 (GP0/GP1) |
+| Pins | Dedicated to the SCI | Shared GPIO pins, switched to UART in `board_init()` |
+| FIFO | None | 32 bytes each for TX and RX |
+
+A controller connected outside the CPU can be mapped to any address, depending on how its chip select is decoded. An on-chip controller like the UART is already part of the chip, so its register addresses are fixed. On the RP2350, the UART0 registers are mapped as shown in the table below.
+
+### UART0 register mapping
+
+| Register | Address | Size | Purpose |
+|---|---|---|---|
+| UARTDR | `0x40070000` | 4 bytes | Data: write a byte to send it, read to get a received byte |
+| UARTRSR | `0x40070004` | 4 bytes | Receive status (errors) / error clear |
+| UARTFR | `0x40070018` | 4 bytes | Flags: TX FIFO full, RX FIFO empty, busy, etc. |
+| UARTIBRD | `0x40070024` | 4 bytes | Baud rate divisor (integer part) |
+| UARTFBRD | `0x40070028` | 4 bytes | Baud rate divisor (fractional part) |
+| UARTLCR_H | `0x4007002c` | 4 bytes | Line control: word length, parity, stop bits, FIFO enable |
+| UARTCR | `0x40070030` | 4 bytes | Control: enable the UART, TX, and RX |
+| UARTIFLS | `0x40070034` | 4 bytes | FIFO level that triggers an interrupt |
+| UARTIMSC | `0x40070038` | 4 bytes | Interrupt mask |
+
+UART1 has the same registers starting at `0x40078000`. For details, see the UART section of the RP2350 datasheet (based on the Arm PL011 Technical Reference Manual).
+
+### H8 SCI vs RP2350 UART registers
+
+The registers that play the same roles as the book's SCI registers:
+
+| Role | H8 SCI | RP2350 UART |
+|---|---|---|
+| Serial mode (data bits, parity, stop bits) | SMR | UARTLCR_H |
+| Baud rate | BRR (one value) | UARTIBRD + UARTFBRD (integer + fraction) |
+| Enable/disable TX and RX | SCR | UARTCR (interrupts: UARTIMSC) |
+| Byte to send | TDR | UARTDR (write) |
+| Status (TX done, RX done, etc.) | SSR | UARTFR (errors: UARTRSR) |
+| Received byte | RDR | UARTDR (read) |
+
+- **One data register:** The SCI has separate registers for sending (TDR) and receiving (RDR). The UART uses one address (UARTDR): writing sends, reading receives.
+- **No flag clearing:** With the SCI, software clears the TDRE/RDRF bits in SSR after each byte. The UART's FIFO handles this, so the flags in UARTFR only need to be read.
+- **Register size:** SCI registers are 1 byte and packed back to back. UART registers are 4 bytes each with gaps between some of them (see List 2.1 above).
+
+### Register definitions (from `serial.c`)
+
+These registers are defined as a struct near the top of `serial.c`, like the book's `struct h8_3069f_sci`. The base addresses come from `rp2350.h`.
+
+```c
+/* rp2350.h */
+#define UART0_BASE 0x40070000UL
+#define UART1_BASE 0x40078000UL
+```
+
+```c
+/* serial.c */
+struct rp2350_uart {
+  volatile uint32 dr;       /* 0x00 data */
+  volatile uint32 rsr;      /* 0x04 receive status / error clear */
+  volatile uint32 _res0[4]; /* 0x08-0x14 unused (padding) */
+  volatile uint32 fr;       /* 0x18 flags */
+  volatile uint32 _res1;    /* 0x1c unused (padding) */
+  volatile uint32 ilpr;     /* 0x20 */
+  volatile uint32 ibrd;     /* 0x24 integer baud divisor */
+  volatile uint32 fbrd;     /* 0x28 fractional baud divisor */
+  volatile uint32 lcr_h;    /* 0x2c line control */
+  volatile uint32 cr;       /* 0x30 control */
+  volatile uint32 ifls;     /* 0x34 interrupt FIFO level */
+  volatile uint32 imsc;     /* 0x38 interrupt mask */
+};
+
+static struct {
+  volatile struct rp2350_uart *uart;
+} regs[SERIAL_DEVICE_NUM] = {
+  { (volatile struct rp2350_uart *)UART0_BASE },
+  { (volatile struct rp2350_uart *)UART1_BASE },
+};
+```
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| Base addresses | `H8_3069F_SCI0`–`SCI2` macros in `serial.c` | `UART0_BASE`, `UART1_BASE` in `rp2350.h` |
+| Struct | `struct h8_3069f_sci` (7 × `uint8`) | `struct rp2350_uart` (`uint32` + padding) |
+| Device table | `regs[]` with 3 entries | `regs[]` with 2 entries |
