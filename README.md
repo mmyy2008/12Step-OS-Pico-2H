@@ -8,7 +8,8 @@ brew install picotool                  # ELF-to-UF2 conversion and flashing
 brew install minicom lrzsz             # Serial terminal and XMODEM transfer (replacing kermit used in the book)
 ```
 # Pico 2 H Memory Map
-<img width="540" alt="Pico 2 H memory map" src="https://github.com/user-attachments/assets/0a530eb8-fdcd-4ba6-9a8f-68f4ed54c289" />
+
+<img width="1100" height="966" alt="image" src="https://github.com/user-attachments/assets/ebc22d76-58dc-4aca-a645-06adf9b9d033" />
 
 On the RP2350 (Arm mode), the ROM, flash, SRAM, and peripherals all share a single 32-bit address space. The Pico 2 H has far more memory than the H8/3069F:
 
