@@ -23,6 +23,101 @@ Thanks to **XIP (Execute In Place)**, code runs directly from flash without bein
 - **OS:** Received over XMODEM as an ELF file, then loaded into SRAM from `0x2000_0000` and executed.
 - **SRAM layout (from step 4 onward):** kzload keeps its own variables and stack near the end of SRAM so they don't overlap the OS load area, the same idea as the RAM split in the book's linker script (`ld.scr`).
 
+# Board Overview: H8/3069F LAN Board vs. Raspberry Pi Pico 2 H
+
+This page compares the original board and the target board, and shows how their parts correspond.
+
+---
+
+## H8/3069F Network-Capable Microcontroller LAN Board
+
+<img width="515" height="388" alt="image" src="https://github.com/user-attachments/assets/d120866e-7c8b-4c6b-8433-0dee6d5633c5" />
+
+### ① H8/3069F microcontroller
+- **Microcontroller (MCU):** a small computer that combines a CPU, memory, I/O ports, timers, serial communication and more on a single chip.
+- **CPU:** the central processing unit, which reads and executes program instructions one at a time.
+
+### ② DIP switch
+Selects the CPU's operating mode: writing to the flash ROM, or booting from the flash ROM.
+- **Flash ROM (flash memory):** memory that keeps its contents when the power is off and can be rewritten electrically.
+- **Boot:** the startup process from power-on or reset until the target program starts running.
+
+### ③ Reset button
+
+### ④ Power connector
+Connect the power adapter here.
+
+### ⑤ Serial connector
+An I/O (Input/Output) interface of the board.
+- **Interface:** a definition of the connector shape, pin assignment, voltage levels and signaling method. Serial communication is the most common one.
+
+### ⑥ LAN connector
+An I/O interface of the board.
+
+### Key point
+The flash ROM can be rewritten over the serial port without any special equipment, so you can write your own boot loader.
+- **Boot loader:** a small program that runs first, right after power-on or reset. It loads the main program into memory and hands over execution to it.
+
+---
+
+## Raspberry Pi Pico 2 H
+
+<img width="716" height="398" alt="image" src="https://github.com/user-attachments/assets/b0daa84a-ef99-44dd-9de2-b47839ac5315" />
+
+### ① RP2350 microcontroller
+- CPU cores: 2 × Arm Cortex-M33 and 2 × RISC-V (Hazard3). One of the two types is selected at boot.
+- 520 KB of on-chip RAM. There is no flash ROM inside the chip; it is mounted on the board as a separate chip (see ⑦).
+- **RAM:** working memory used while a program is running. Reads and writes are very fast, but the contents are lost when the power is off.
+
+### ② BOOTSEL button (corresponds to the DIP switch)
+Holding it down at power-on enters the mode for writing to the flash ROM (⑦). Booting without pressing it starts the program from the flash ROM.
+
+### ③ Reset button: none
+Connecting the RUN pin (pin 30) to GND resets the board.
+- **GND:** the 0 V reference point for voltages in an electrical circuit.
+
+### ④ Power connector (micro-USB)
+A USB cable to a PC provides both power and program writing.
+
+### ⑤ Serial: no dedicated connector
+UART0 is brought out on GPIO pins (GP0 = TX on pin 1, GP1 = RX on pin 2) and connected to a PC through a USB-to-serial converter.
+- **UART0:** the first (number 0) of the UART communication blocks built into the RP2350.
+- **UART:** a serial communication circuit that sends and receives data one bit at a time.
+- **GPIO pin:** a general-purpose pin that software can configure as either input or output.
+
+> **Note:** The signals are at 3.3 V. Connecting an RS-232C device (around ±12 V) directly can damage the board.
+
+### ⑥ LAN: none
+
+### ⑦ QSPI flash ROM
+Where the program is stored. The CPU fetches and executes instructions directly from it (XIP: eXecute In Place).
+
+### ⑧ Debug connector (3-pin SWD)
+Connecting a Debug Probe or similar tool lets you write programs and debug them by halting execution and inspecting their state.
+- **Debugging:** the work of finding and fixing bugs in a program.
+
+### ⑨ LED
+For checking operation (connected to GP25).
+
+### Key point
+The boot ROM inside the chip has a built-in USB programming function, so the flash ROM can be rewritten without any special equipment.
+
+---
+
+## Part correspondence
+
+| # | H8/3069F LAN board | Raspberry Pi Pico 2 H |
+|---|---|---|
+| ① | H8/3069F (H8/300H core × 1) | RP2350 (Cortex-M33 × 2 / Hazard3 × 2) |
+| ② | DIP switch | BOOTSEL button |
+| ③ | Reset button | None (RUN pin 30 to GND) |
+| ④ | DC power jack | micro-USB |
+| ⑤ | RS-232C D-sub 9-pin connector | UART0 on GP0/GP1 (3.3 V) |
+| ⑥ | LAN connector (RTL8019AS) | None |
+| ⑦ | Flash ROM built into the MCU | External QSPI flash ROM |
+| ⑧ | — | SWD debug connector |
+| ⑨ | — | LED (GP25) |
+
 # Step 1: Hello World
 
 ## main.c
