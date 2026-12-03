@@ -1,0 +1,32 @@
+OUTPUT_FORMAT("elf32-littlearm")
+OUTPUT_ARCH(arm)
+ENTRY(start)
+
+SECTIONS
+{
+	. = 0x10000000;
+
+	.vectors : {
+		vector.o(.vectors)
+	}
+
+	.text : {
+		vector.o(.embedded_block)
+		*(.text)
+	}
+
+	.rodata : {
+		*(.strings)
+		*(.rodata)
+		*(.rodata.*)
+	}
+
+	.data : {
+		*(.data)
+	}
+
+	.bss : {
+		*(.bss)
+		*(COMMON)
+	}
+}
