@@ -602,7 +602,7 @@ minicom -D /dev/cu.usbserial-XXXX -b 115200
 ```
 
 > On macOS, use the `/dev/cu.*` device rather than `/dev/tty.*`. The `tty.*` device waits for the DCD (carrier detect) signal and may not open.
-# Step 2
+# Step 2: Serial Communication
 
 ## Accessing Controller Registers Through a Struct (List 2.1)
 
