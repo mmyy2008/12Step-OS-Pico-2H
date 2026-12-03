@@ -843,3 +843,209 @@ uint32 fbrd = ((div & 0x7f) + 1) / 2;        /* round to nearest 1/64 */
 - **Why 115200 bps works:** The book stays at 9600 bps because higher rates can be unreliable with the H8's limited SCI clock. The fractional divisor keeps the error at about 0.08% even at 115200 bps with a 12MHz clock.
 - **Write order matters:** UARTIBRD and UARTFBRD take effect only when UARTLCR_H is written afterwards, so `serial_init()` writes them before `lcr_h`.
 - **If the clock changes:** When a later step uses the PLL to raise `clk_peri`, only `UART_CLK_HZ` needs to change.
+
+## Sending One Character (Section 2.2.5)
+
+The book sends a character using two SCI registers: TDR (the byte to send) and SSR (status). On the RP2350, UARTDR holds the byte and **UARTFR** (flag register) shows the status.
+
+| SSR bit (H8) | Meaning | RP2350 UARTFR |
+|---|---|---|
+| 7: TDRE | 1 = transmit done (TDR is empty) | bit 5: TXFF, 1 = TX FIFO **full** (opposite sense) |
+| 6: RDRF | 1 = receive done (data in RDR) | bit 4: RXFE, 1 = RX FIFO **empty** (opposite sense) |
+| — | — | bit 7: TXFE (TX FIFO empty), bit 3: BUSY (still sending) |
+
+```c
+/* serial.c */
+#define UART_FR_TXFF  (1UL << 5)  /* TX FIFO full */
+#define UART_FR_RXFE  (1UL << 4)  /* RX FIFO empty */
+```
+
+| Step | Book (H8 SCI) | Pico 2 H (RP2350 UART) |
+|---|---|---|
+| 1 | Wait until SSR.TDRE is 1 | Wait until UARTFR.TXFF is 0 |
+| 2 | Write the byte to TDR | Write the byte to UARTDR |
+| 3 | Clear SSR.TDRE to start sending | Not needed: writing UARTDR starts it |
+| 4 | The SCI sets TDRE again when done | The FIFO accepts the next byte while sending |
+
+`serial_is_send_enable()` and `serial_send_byte()` from step 1 already do this:
+
+```c
+int serial_is_send_enable(int index)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+  return !(uart->fr & UART_FR_TXFF);   /* Room in the TX FIFO? */
+}
+
+int serial_send_byte(int index, unsigned char c)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+
+  while (!serial_is_send_enable(index))
+    ;
+  uart->dr = c;   /* No flag to clear, unlike TDRE on the SCI */
+
+  return 0;
+}
+```
+
+- **Opposite sense:** SSR's bits say "ready" when they are 1. UARTFR's bits say "not ready" (full/empty) when they are 1, so the checks are inverted.
+- **Common pattern:** Like the book's note says, most controllers follow the same pattern: stop the controller, set the mode, then start it; and to handle an event, check the status register. The PL011 follows this too, except that the FIFO removes the step of clearing status bits.
+
+## Terminal Conversion (Section 2.2.6)
+
+`puts()` calls `putc()`, which calls the serial driver's `serial_send_byte()`. `putc()` converts the C newline `'\n'` (0x0a) into `"\r\n"`, because serial terminals expect a carriage return before the line feed.
+
+```c
+/* lib.c */
+int putc(unsigned char c)
+{
+  if (c == '\n')
+    serial_send_byte(SERIAL_DEFAULT_DEVICE, '\r');
+  return serial_send_byte(SERIAL_DEFAULT_DEVICE, c);
+}
+```
+
+This code is unchanged from the book. Only the output device differs: `SERIAL_DEFAULT_DEVICE` is UART0 instead of SCI1 (see `defines.h` in step 1).
+
+## Adding Library Functions (Section 2.3)
+
+Step 2 adds common library functions to `lib.c` so later steps can use them without the C standard library.
+
+**Files changed:** [`lib.h`](02/bootload/lib.h), [`lib.c`](02/bootload/lib.c), [`main.c`](02/bootload/main.c)
+(The other files in [`02/bootload`](02/bootload) are the same as step 1.)
+
+### lib.h
+
+```c
+#ifndef _LIB_H_INCLUDED_
+#define _LIB_H_INCLUDED_
+
+void *memset(void *b, int c, long len);                  /* Fill memory */
+void *memcpy(void *dst, const void *src, long len);      /* Copy memory */
+int memcmp(const void *b1, const void *b2, long len);    /* Compare memory */
+int strlen(const char *s);                               /* String length */
+char *strcpy(char *dst, const char *src);                /* Copy string */
+int strcmp(const char *s1, const char *s2);              /* Compare strings */
+int strncmp(const char *s1, const char *s2, int len);    /* Compare strings (with length) */
+
+int putc(unsigned char c);                       /* Send one character */
+int puts(unsigned char *str);                    /* Send a string */
+int putxval(unsigned long value, int column);    /* Print a value in hex */
+
+#endif
+```
+
+### lib.c
+
+The library functions are plain C with no hardware access, so they work on the RP2350 without changes. See [`lib.c`](02/bootload/lib.c) for the full source. The new output function is `putxval()`, which prints a value in hex:
+
+```c
+/* Print a value in hex (column: number of digits, 0 = as many as needed) */
+int putxval(unsigned long value, int column)
+{
+  char buf[9];
+  char *p;
+
+  p = buf + sizeof(buf) - 1;
+  *(p--) = '\0';
+
+  if (!value && !column)
+    column++;
+
+  while (value || column) {
+    *(p--) = "0123456789abcdef"[value & 0xf];
+    value >>= 4;
+    if (column) column--;
+  }
+
+  puts(p + 1);
+
+  return 0;
+}
+```
+
+### `int` size: H8 vs Cortex-M33
+
+The book spends some time on `int` being 16 bits on the H8. This doesn't apply to the Pico 2 H:
+
+| | Book (H8/300H) | Pico 2 H (Cortex-M33) |
+|---|---|---|
+| `int` | 16 bits | 32 bits |
+| `long` | 32 bits | 32 bits |
+| `-mint32` option | Exists, but not used (breaks multiply/divide) | Not needed: `int` is already 32 bits |
+| 32-bit divide | No hardware instruction (needs a software library) | Hardware instructions (`SDIV`/`UDIV`) |
+
+- **Lengths stay `long`:** The book uses `long` for memory lengths because `int` is only 16 bits on the H8. On Arm both are 32 bits, so `long` is kept to match the book.
+- **Decimal output works:** The book avoids a decimal version of `putxval()` because 32-bit division isn't available on the H8. On the Cortex-M33, `value / 10` compiles to a single hardware instruction, so the book's decimal version (List 2.16) would also work.
+- **`memset`/`memcpy` also help the compiler:** Even with `-ffreestanding`, gcc may generate calls to `memset()` and `memcpy()` on its own (for example, for large struct copies). Defining them here avoids link errors later.
+
+## Running the Program (Section 2.4)
+
+`main.c` adds calls to `putxval()`:
+
+```c
+#include "defines.h"
+#include "board.h"
+#include "serial.h"
+#include "lib.h"
+
+int main(void)
+{
+  board_init();  /* Added: required only on Pico 2 H */
+  serial_init(SERIAL_DEFAULT_DEVICE);
+
+  puts("Hello World!\n");
+
+  putxval(0x10, 0);   puts("\n");
+  putxval(0xffff, 0); puts("\n");
+
+  while (1)
+    ;
+
+  return 0;
+}
+```
+
+### How to Run
+
+```sh
+cd 02/bootload
+make
+make image
+```
+
+Write `kzload.uf2` the same way as step 1 (hold BOOTSEL while plugging in USB, then `make write`), and open the terminal:
+
+```sh
+minicom -D /dev/cu.usbserial-XXXX -b 115200
+```
+
+The book switches the DIP switch between write mode and run mode. On the Pico 2 H, `make write` (`picotool load -x`) writes the program and starts it right away, so no switching is needed.
+
+Expected output:
+
+```
+Hello World!
+10
+ffff
+```
+
+## Startup (Section 2.5)
+
+The book explains how the CPU finds the first instruction: through the **reset vector** in the interrupt vector table. The idea is the same on the Pico 2 H, but the table looks different (see `vector.c` in step 1).
+
+| | Book (H8) | Pico 2 H (RP2350, Cortex-M33) |
+|---|---|---|
+| Vector table location | `0x000000`–`0x0000ff` (fixed) | `0x10000000` (top of flash), placed by `ld.scr` |
+| What runs first after reset | The CPU reads the reset vector | The boot ROM checks the IMAGE_DEF block, then starts the image |
+| Entry 0 | Reset vector (`start`) | Initial stack pointer |
+| Entry 1 | Other interrupt vector | Reset vector (`start`) |
+| Symbol names | `_start` in `startup.s`, `start` in C | `start` in both (no leading `_`) |
+
+- **Reset is an exception:** On both CPUs, reset is handled like an interrupt: the CPU looks up the handler address in the vector table and jumps there.
+- **Linker script:** `ld.scr` puts `vector.o(.vectors)` first, so the table lands at the top of flash. The linker script is covered in more detail in step 3.
+- **Interrupts:** The full vector table and interrupt handling come in step 7.
+
+## Summary 
+
+This step covered the serial driver, added library functions, and explained startup. One problem remains: **static (global) variables can't be written yet.** Automatic (local) variables live on the stack in SRAM, so they work. But `.data` and `.bss` are still placed in flash by `ld.scr` (same as the book), so writes to global and static variables don't work as expected. Step 3 fixes this.
