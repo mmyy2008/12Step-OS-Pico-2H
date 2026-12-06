@@ -1,0 +1,102 @@
+/*
+ * Serial driver: H8 SCI -> RP2350 UART (ARM PL011)
+ * Same structure and function names as the book.
+ */
+#include "defines.h"
+#include "rp2350.h"
+#include "serial.h"
+
+#define SERIAL_DEVICE_NUM 2
+
+#define UART_CLK_HZ 12000000UL  /* clk_peri (see board.c) */
+#define UART_BAUD   115200UL    /* The book uses 9600; change here if you like */
+
+struct rp2350_uart {
+  volatile uint32 dr;     /* 0x00 data */
+  volatile uint32 rsr;    /* 0x04 receive status / error clear */
+  volatile uint32 _res0[4];
+  volatile uint32 fr;     /* 0x18 flags */
+  volatile uint32 _res1;
+  volatile uint32 ilpr;   /* 0x20 */
+  volatile uint32 ibrd;   /* 0x24 integer baud divisor */
+  volatile uint32 fbrd;   /* 0x28 fractional baud divisor */
+  volatile uint32 lcr_h;  /* 0x2c line control */
+  volatile uint32 cr;     /* 0x30 control */
+  volatile uint32 ifls;   /* 0x34 */
+  volatile uint32 imsc;   /* 0x38 interrupt mask */
+};
+
+#define UART_FR_TXFF  (1UL << 5)  /* TX FIFO full */
+#define UART_FR_RXFE  (1UL << 4)  /* RX FIFO empty */
+#define UART_LCR_H_WLEN_8 (3UL << 5)
+#define UART_LCR_H_FEN    (1UL << 4)
+#define UART_CR_UARTEN (1UL << 0)
+#define UART_CR_TXE    (1UL << 8)
+#define UART_CR_RXE    (1UL << 9)
+
+static struct {
+  volatile struct rp2350_uart *uart;
+} regs[SERIAL_DEVICE_NUM] = {
+  { (volatile struct rp2350_uart *)UART0_BASE },
+  { (volatile struct rp2350_uart *)UART1_BASE },
+};
+
+/* Initialize device */
+int serial_init(int index)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+
+  /* Baud divisor = UART_CLK / (16 * baud), fraction in 1/64 units */
+  uint32 div = (8 * UART_CLK_HZ) / UART_BAUD;  /* = divisor * 128 */
+  uint32 ibrd = div >> 7;
+  uint32 fbrd = ((div & 0x7f) + 1) / 2;
+
+  uart->cr = 0;
+  uart->ibrd = ibrd;
+  uart->fbrd = fbrd;
+  uart->lcr_h = UART_LCR_H_WLEN_8 | UART_LCR_H_FEN; /* 8N1, FIFO on (also latches the divisor) */
+  uart->imsc = 0;                                   /* No interrupts */
+  uart->cr = UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE;
+
+  return 0;
+}
+
+/* Ready to send? */
+int serial_is_send_enable(int index)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+  return !(uart->fr & UART_FR_TXFF);
+}
+
+/* Send one byte */
+int serial_send_byte(int index, unsigned char c)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+
+  /* Wait until the TX FIFO has room */
+  while (!serial_is_send_enable(index))
+    ;
+  uart->dr = c;
+
+  return 0;
+}
+
+/* Data received? */
+int serial_is_recv_enable(int index)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+  return !(uart->fr & UART_FR_RXFE);
+}
+
+/* Receive one byte */
+unsigned char serial_recv_byte(int index)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+
+  /* Wait until a byte arrives */
+  while (!serial_is_recv_enable(index))
+    ;
+
+  /* Bits 7:0 are the data; bits 11:8 are error flags. No flag to clear. */
+  return uart->dr & 0xff;
+}
