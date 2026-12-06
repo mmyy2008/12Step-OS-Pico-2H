@@ -1350,7 +1350,7 @@ On the Pico 2 H, SRAM is used like this:
 
 | Address | Use |
 |---|---|
-| `0x20000000`–`0x2007ffff` | Free (the OS will be loaded here from step 4) |
+| `0x20000000`–`0x2007ffff` | Free (the OS will be loaded here in later steps) |
 | `0x20080000`–`0x20080fff` | `data` region: kzload's static variables |
 | `0x20081000`–`0x20081fff` | Stack (grows down from `0x20082000`) |
 
@@ -1582,3 +1582,673 @@ static_bss  = 50
 ## Summary
 
 Static variables can now be read and written, so programs finally behave the way they are written in C. On a PC the system takes care of this; in embedded programming, the program has to do it itself. The next step starts building the boot loader.
+
+# Step 4: Transferring Files over Serial
+
+## The Boot Loader (Section 4.1)
+
+So far, every program has been written to flash and run from flash. Steps 1–3 already provide what a boot loader needs: the stack pointer is set (so C functions can be called), static variables work, and the serial port can send. From here on, the program becomes a **boot loader**.
+
+### Why a boot loader is needed (4.1.1)
+
+Flash memory can only be rewritten a limited number of times. The book notes that the H8/3069F's internal flash is guaranteed for only 100 rewrites, which would run out quickly while developing an OS.
+
+So instead of writing the OS to flash every time, a small program in flash receives the OS over serial, loads it into RAM, and starts it. This program is the boot loader, and starting the system in stages like this is called **bootstrapping**.
+
+On the Pico 2 H, the external flash can be rewritten many more times than the H8's internal flash, so the rewrite limit is less of a concern. The boot loader is still worth building:
+
+- **Faster development:** Once kzload is in flash, a new OS can be sent over serial without holding BOOTSEL and reconnecting USB.
+- **Same structure as the book:** The rest of the book builds on the boot loader + OS split.
+
+The trade-off: RAM loses its contents when the power is off, so the OS has to be downloaded every time. A finished product usually puts the OS in flash instead (**ROM-ization**). The book lists three ways:
+
+| | Method | Pico 2 H notes |
+|---|---|---|
+| ① | Write the OS itself to flash and run it from there (with VA ≠ PA for the data area) | Natural on the RP2350: code runs from flash through XIP, like kzload does now |
+| ② | Like ①, but also copy the text area to RAM at startup, because ROM is slower than RAM | XIP flash is slower than SRAM (the cache helps), so this can speed things up |
+| ③ | Keep both the boot loader and the OS image in flash; the boot loader loads the OS into RAM | Keeps the boot loader, so the OS needs no changes |
+
+Like the book, this port doesn't ROM-ize the OS.
+
+## File Transfer over Serial (Section 4.2)
+
+The boot loader needs to:
+
+- Download the OS executable over serial and keep it in RAM
+- Load (expand) the executable into the right place in RAM
+- Run the loaded OS
+
+This step does the first part: downloading a file. Instead of inventing a custom format (which would need a custom program on the PC side too), the book uses **XMODEM**, an old and simple file transfer protocol from the days of modem communication. Many tools support it, and it's simple to implement. It isn't fast or very robust, but the OS is small, and a failed transfer can simply be repeated.
+
+### The XMODEM protocol (4.2.1)
+
+| Side | Rules |
+|---|---|
+| Sender | ① Start sending when an NAK arrives from the receiver<br>② Send the data in fixed-size blocks; pad the last block with EOF (`0x1a`)<br>③ After each block, wait for ACK (send the next block) or NAK (resend the same block)<br>④ At the end, send EOT and wait for ACK<br>⑤ To cancel, send CAN |
+| Receiver | ① When ready, send NAK periodically; start receiving when data arrives<br>② On SOH, receive a block; reply ACK if it's correct, NAK if not (e.g. checksum error)<br>③ On EOT, reply ACK and finish<br>④ To cancel, send CAN |
+
+Block format:
+
+| Field | Size | Meaning |
+|---|---|---|
+| a | 1 byte | SOH (`0x01`) |
+| b | 1 byte | Block number, starting at 1 (after 255 comes 0) |
+| c | 1 byte | Block number with all bits inverted (for checking) |
+| d | 128 bytes | Data; padded with EOF if shorter than 128 bytes |
+| e | 1 byte | Checksum of the data |
+
+**ACK** (ACKnowledge) means "received correctly", and **NAK** (Negative AcKnowledge) means "error, send again".
+
+## Implementing XMODEM (Section 4.3)
+
+| | Files |
+|---|---|
+| Added | [`xmodem.h`](04/bootload/xmodem.h), [`xmodem.c`](04/bootload/xmodem.c): the XMODEM protocol |
+| Changed | [`main.c`](04/bootload/main.c): command operation<br>[`ld.scr`](04/bootload/ld.scr): buffer area for downloads<br>[`serial.h`](04/bootload/serial.h), [`serial.c`](04/bootload/serial.c): receiving characters<br>[`lib.h`](04/bootload/lib.h), [`lib.c`](04/bootload/lib.c): library functions for receiving strings<br>[`Makefile`](04/bootload/Makefile): add `xmodem.o` |
+
+This is the same list as the book. The other files in [`04/bootload`](04/bootload) are the same as step 3.
+
+### XMODEM implementation (4.3.1)
+
+```c
+#ifndef _XMODEM_H_INCLUDED_
+#define _XMODEM_H_INCLUDED_
+
+long xmodem_recv(char *buf);  /* Receive a file with XMODEM */
+
+#endif
+```
+
+```c
+#include "defines.h"
+#include "serial.h"
+#include "lib.h"
+#include "xmodem.h"
+
+#define XMODEM_SOH 0x01
+#define XMODEM_STX 0x02
+#define XMODEM_EOT 0x04
+#define XMODEM_ACK 0x06
+#define XMODEM_NAK 0x15
+#define XMODEM_CAN 0x18
+#define XMODEM_EOF 0x1a /* Ctrl-Z */
+
+#define XMODEM_BLOCK_SIZE 128
+
+/* Send NAK periodically until the sender starts */
+static int xmodem_wait(void)
+{
+  long cnt = 0;
+
+  while (!serial_is_recv_enable(SERIAL_DEFAULT_DEVICE)) {
+    if (++cnt >= 2000000) {
+      cnt = 0;
+      serial_send_byte(SERIAL_DEFAULT_DEVICE, XMODEM_NAK);
+    }
+  }
+
+  return 0;
+}
+
+/* Receive one block */
+static int xmodem_read_block(unsigned char block_number, char *buf)
+{
+  unsigned char c, block_num, check_sum;
+  int i;
+
+  block_num = serial_recv_byte(SERIAL_DEFAULT_DEVICE);
+  if (block_num != block_number)
+    return -1;
+
+  block_num ^= serial_recv_byte(SERIAL_DEFAULT_DEVICE);
+  if (block_num != 0xff)
+    return -1;
+
+  check_sum = 0;
+  for (i = 0; i < XMODEM_BLOCK_SIZE; i++) {
+    c = serial_recv_byte(SERIAL_DEFAULT_DEVICE);
+    *(buf++) = c;
+    check_sum += c;
+  }
+
+  check_sum ^= serial_recv_byte(SERIAL_DEFAULT_DEVICE);
+  if (check_sum)
+    return -1;
+
+  return i;
+}
+
+long xmodem_recv(char *buf)
+{
+  int r, receiving = 0;
+  long size = 0;
+  unsigned char c, block_number = 1;
+
+  while (1) {
+    if (!receiving)
+      xmodem_wait(); /* Send NAK until the sender starts */
+
+    c = serial_recv_byte(SERIAL_DEFAULT_DEVICE);
+
+    if (c == XMODEM_EOT) { /* End of transfer */
+      serial_send_byte(SERIAL_DEFAULT_DEVICE, XMODEM_ACK);
+      break;
+    } else if (c == XMODEM_CAN) { /* Cancelled */
+      return -1;
+    } else if (c == XMODEM_SOH) { /* Start of a block */
+      receiving++;
+      r = xmodem_read_block(block_number, buf);
+      if (r < 0) { /* Receive error */
+        serial_send_byte(SERIAL_DEFAULT_DEVICE, XMODEM_NAK);
+      } else { /* Received correctly */
+        block_number++;
+        size += r;
+        buf  += r;
+        serial_send_byte(SERIAL_DEFAULT_DEVICE, XMODEM_ACK);
+      }
+    } else {
+      if (receiving)
+        return -1;
+    }
+  }
+
+  return size;
+}
+```
+
+| Function | Role |
+|---|---|
+| `xmodem_wait()` | Sends NAK periodically until the sender starts |
+| `xmodem_read_block()` | Receives one block and checks the block number and checksum |
+| `xmodem_recv()` | The whole receive process; returns the file size, or -1 on error |
+
+`xmodem.c` only calls the serial driver, so it is the same as the book.
+
+- **NAK interval:** `xmodem_wait()` sends NAK every 2,000,000 loop iterations. The book says this is about 8 seconds on the H8. The interval depends on the CPU clock and the compiled code, so on the Pico 2 H (12MHz) it will be different. Change the number if transfers are hard to start.
+- **Known timing issue:** As the book explains, if the counter hits its limit right after a byte starts arriving, an NAK can be sent in the middle of a transfer. This is rare, and a failed transfer can be retried.
+
+### Command operation (4.3.2)
+
+`main.c` now shows a **prompt** (`kzload>`), reads a command line, and acts on it:
+
+| Command | Action |
+|---|---|
+| `load` | Download a file with XMODEM into the buffer |
+| `dump` | Hex dump of the downloaded file |
+
+```c
+#include "defines.h"
+#include "board.h"
+#include "serial.h"
+#include "xmodem.h"
+#include "lib.h"
+
+static int init(void)
+{
+  /* Symbols defined in the linker script */
+  extern int erodata, data_start, edata, bss_start, ebss;
+
+  /*
+   * Initialize the data and BSS areas.
+   * Global variables are not initialized until this is done.
+   */
+  memcpy(&data_start, &erodata, (long)&edata - (long)&data_start);
+  memset(&bss_start, 0, (long)&ebss - (long)&bss_start);
+
+  board_init();  /* Added: required only on Pico 2 H */
+
+  /* Initialize the serial device */
+  serial_init(SERIAL_DEFAULT_DEVICE);
+
+  return 0;
+}
+
+/* Hex dump of memory */
+static int dump(char *buf, long size)
+{
+  long i;
+
+  if (size < 0) {
+    puts("no data.\n");
+    return -1;
+  }
+  for (i = 0; i < size; i++) {
+    putxval(buf[i], 2);
+    if ((i & 0xf) == 15) {
+      puts("\n");
+    } else {
+      if ((i & 0xf) == 7) puts(" ");
+      puts(" ");
+    }
+  }
+  puts("\n");
+
+  return 0;
+}
+
+static void wait()
+{
+  volatile long i;
+  for (i = 0; i < 300000; i++)
+    ;
+}
+
+int main(void)
+{
+  static char buf[16];
+  static long size = -1;
+  static unsigned char *loadbuf = NULL;
+  extern int buffer_start; /* Buffer defined in the linker script */
+
+  init();
+
+  puts("kzload (kozos boot loader) started.\n");
+
+  while (1) {
+    puts("kzload> "); /* Prompt */
+    gets(buf); /* Receive a command from the serial port */
+
+    if (!strcmp(buf, "load")) { /* Download a file with XMODEM */
+      loadbuf = (char *)(&buffer_start);
+      size = xmodem_recv(loadbuf);
+      wait(); /* Wait until the transfer program exits and the terminal is back */
+      if (size < 0) {
+        puts("\nXMODEM receive error!\n");
+      } else {
+        puts("\nXMODEM receive succeeded.\n");
+      }
+    } else if (!strcmp(buf, "dump")) { /* Hex dump of memory */
+      puts("size: ");
+      putxval(size, 0);
+      puts("\n");
+      dump(loadbuf, size);
+    } else {
+      puts("unknown.\n");
+    }
+  }
+
+  return 0;
+}
+```
+
+- **`init()`** is the same as in step 3. The static variable sample from step 3 is removed.
+- **`gets()`** reads one line from the console (see 4.3.5), and `strcmp()` (from step 2) checks the command.
+- **`wait()`** waits a moment after the transfer, until the transfer program exits and the terminal is back in control.
+- **`char` is unsigned on Arm:** `dump()` passes `buf[i]` (a `char`) to `putxval()`. On the H8, `char` is signed, so a byte of `0x80` or more would be sign-extended to `ffffff80`. On Arm, `char` is unsigned by default, so every byte prints as two hex digits.
+
+### Placing the file buffer (4.3.3)
+
+The download buffer is defined in the linker script, so all memory layout lives in one place:
+
+```ld
+MEMORY
+{
+	romall(rx)	: o = 0x10000000, l = 0x400000 /* 4MB (external flash) */
+	vectors(r)	: o = 0x10000000, l = 0x000100 /* top of flash */
+	rom(rx)		: o = 0x10000100, l = 0x3fff00
+
+	ramall(rwx)	: o = 0x20000000, l = 0x082000 /* 520KB (SRAM) */
+	buffer(rwx)	: o = 0x20060000, l = 0x020000 /* 128KB */
+	data(rwx)	: o = 0x20080000, l = 0x001000
+	stack(rw)	: o = 0x20082000, l = 0x000000 /* end of SRAM */
+}
+```
+
+```ld
+	.buffer : {
+		buffer_start = . ;
+	} > buffer
+```
+
+`buffer_start` is a symbol at the start of the `buffer` region, used from C as `&buffer_start`, just like `data_start` in step 3.
+
+The downloaded file is only kept here temporarily: later steps expand it to its real place in RAM, starting from the beginning of SRAM. So the buffer goes in the upper part of SRAM:
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| `buffer` | `0xffdf20`, 8KB | `0x20060000`, 128KB |
+| `data` | `0xfffc20`, `0x300` bytes | `0x20080000`, 4KB |
+| `stack` | `0xffff00` | `0x20082000` |
+
+| Address (Pico 2 H) | Use |
+|---|---|
+| `0x20000000`–`0x2005ffff` | Free (for the OS in later steps) |
+| `0x20060000`–`0x2007ffff` | `buffer`: XMODEM download buffer |
+| `0x20080000`–`0x20080fff` | `data`: kzload's static variables |
+| `0x20081000`–`0x20081fff` | Stack (grows down from `0x20082000`) |
+
+- **Data and stack:** On the H8, the stack grows down from `0xffff00` toward the `data` region, with only about `0x300` bytes in between, so the book warns about large local or static variables. On the Pico 2 H, `data` and the stack each have their own 4KB, but the same caution applies: if they collide, return addresses and variables on the stack get corrupted.
+
+### Serial receive functions (4.3.4)
+
+```c
+#ifndef _SERIAL_H_INCLUDED_
+#define _SERIAL_H_INCLUDED_
+
+int serial_init(int index);                          /* Initialize device */
+int serial_is_send_enable(int index);                /* Ready to send? */
+int serial_send_byte(int index, unsigned char b);    /* Send one byte */
+int serial_is_recv_enable(int index);                /* Data received? */
+unsigned char serial_recv_byte(int index);           /* Receive one byte */
+
+#endif
+```
+
+```c
+/* Data received? */
+int serial_is_recv_enable(int index)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+  return !(uart->fr & UART_FR_RXFE);
+}
+
+/* Receive one byte */
+unsigned char serial_recv_byte(int index)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+
+  /* Wait until a byte arrives */
+  while (!serial_is_recv_enable(index))
+    ;
+
+  /* Bits 7:0 are the data; bits 11:8 are error flags. No flag to clear. */
+  return uart->dr & 0xff;
+}
+```
+
+| | Book (H8 SCI) | Pico 2 H (RP2350 UART) |
+|---|---|---|
+| Data received? | SSR.RDRF is 1 | UARTFR.RXFE is 0 |
+| Read the data | RDR | UARTDR (bits 7:0) |
+| After reading | Clear SSR.RDRF | Nothing (the FIFO handles it) |
+
+- **Error bits:** Reading UARTDR also returns error flags (framing, parity, break, overrun) in bits 11:8, so the data is masked with `& 0xff`.
+- **Comment fix:** The comment on `UART_FR_RXFE` used to say "used in step 2"; it is actually first used here.
+
+### Console receive functions (4.3.5)
+
+Like sending, receiving needs terminal conversion. `getc()` and `gets()` are added to `lib.c`, the receive counterparts of `putc()` and `puts()`:
+
+```c
+#ifndef _LIB_H_INCLUDED_
+#define _LIB_H_INCLUDED_
+
+void *memset(void *b, int c, long len);                  /* Fill memory */
+void *memcpy(void *dst, const void *src, long len);      /* Copy memory */
+int memcmp(const void *b1, const void *b2, long len);    /* Compare memory */
+int strlen(const char *s);                               /* String length */
+char *strcpy(char *dst, const char *src);                /* Copy string */
+int strcmp(const char *s1, const char *s2);              /* Compare strings */
+int strncmp(const char *s1, const char *s2, int len);    /* Compare strings (with length) */
+
+int putc(unsigned char c);                       /* Send one character */
+unsigned char getc(void);                        /* Receive one character */
+int puts(unsigned char *str);                    /* Send a string */
+int gets(unsigned char *buf);                    /* Receive one line */
+int putxval(unsigned long value, int column);    /* Print a value in hex */
+
+#endif
+```
+
+```c
+/* Receive one character (converts '\r' to '\n' and echoes it back) */
+unsigned char getc(void)
+{
+  unsigned char c = serial_recv_byte(SERIAL_DEFAULT_DEVICE);
+  c = (c == '\r') ? '\n' : c;
+  putc(c); /* Echo back */
+  return c;
+}
+
+/* Receive one line (up to the newline, which is removed) */
+int gets(unsigned char *buf)
+{
+  int i = 0;
+  unsigned char c;
+  do {
+    c = getc();
+    if (c == '\n')
+      c = '\0';
+    buf[i++] = c;
+  } while (c);
+  return i - 1;
+}
+```
+
+- **Terminal conversion:** The Enter key sends `'\r'`, which `getc()` converts to `'\n'`.
+- **Echo back:** `getc()` sends each received character back with `putc()`. Without this, nothing would appear in the terminal while typing, even though the board receives the characters. The book does this in `getc()` (console processing), keeping the serial driver to plain sending and receiving.
+
+These functions are the same as the book.
+
+### Makefile (4.3.6)
+
+```makefile
+OBJS  = vector.o startup.o main.o board.o
+OBJS += lib.o serial.o xmodem.o
+```
+
+## Running the Program (Section 4.4)
+
+### Installing the file transfer program (4.4.1)
+
+The XMODEM sender on the PC side comes from **lrzsz**, already installed in [Build Tools](#build-tools-macos):
+
+```sh
+brew install minicom lrzsz
+```
+
+The command name depends on the package: Homebrew's lrzsz may install it as `lsx` rather than `sx`. Check which one you have:
+
+```sh
+ls $(brew --prefix)/bin | grep sx
+```
+
+### Trying a file transfer (4.4.2)
+
+```sh
+cd 04/bootload
+make
+make image
+```
+
+Write `kzload.uf2` as before (hold BOOTSEL while plugging in USB, then `make write`), and connect with minicom:
+
+```sh
+minicom -D /dev/cu.usbserial-XXXX -b 115200
+```
+
+The prompt appears. Typing an unknown command prints `unknown.`, which shows that receiving works. `load` starts waiting for an XMODEM transfer, and kzload sends NAK periodically (not shown on the screen):
+
+```
+kzload (kozos boot loader) started.
+kzload> aaa
+unknown.
+kzload> load
+```
+
+Points to watch for any terminal program (from the book):
+
+- **Start the transfer quickly** after choosing it. While you're picking a file, kzload keeps sending NAK; some transfer programs treat the queued NAKs as errors.
+- **Wait a few seconds** if the transfer doesn't start right away: NAK is only sent every few seconds.
+- **Turn flow control off** (both hardware and software). With flow control on, binary transfers fail.
+
+### Minicom (4.4.4)
+
+The book covers cu, minicom, Kermit, HyperTerminal, and TeraTerm. On macOS, this port uses **minicom**.
+
+1. Run `minicom -s` to open the setup menu.
+   - **Serial port setup:** set both hardware and software flow control to **No**.
+   - **File transfer protocols:** the `xmodem` entry runs `sx`. If you only have `lsx` (see 4.4.1), change it to `lsx -vv`.
+   - Save and exit.
+2. Connect with `minicom -D /dev/cu.usbserial-XXXX -b 115200` and type `load` at the prompt.
+3. Press **Ctrl-A**, then **S** to open the upload menu, choose **xmodem**, and enter the file name. Typing the name (rather than browsing) is quicker; the book suggests sending `defines.h` first.
+
+If it works, kzload prints `XMODEM receive succeeded.`; if not, `XMODEM receive error!`.
+
+The book runs minicom as the superuser; on macOS this isn't needed to use the serial port.
+
+### Checking the result (4.4.8)
+
+After the transfer, `dump` shows the buffer. For this port's `defines.h` (217 bytes):
+
+```
+kzload> dump
+size: 100
+23 69 66 6e 64 65 66 20  5f 44 45 46 49 4e 45 53
+5f 48 5f 49 4e 43 4c 55  44 45 44 5f 0a 23 64 65
+66 69 6e 65 20 5f 44 45  46 49 4e 45 53 5f 48 5f
+49 4e 43 4c 55 44 45 44  5f 0a 0a 23 64 65 66 69
+   :
+0a 0a 23 65 6e 64 69 66  0a 1a 1a 1a 1a 1a 1a 1a
+1a 1a 1a 1a 1a 1a 1a 1a  1a 1a 1a 1a 1a 1a 1a 1a
+1a 1a 1a 1a 1a 1a 1a 1a  1a 1a 1a 1a 1a 1a 1a 1a
+kzload>
+```
+
+Compare it with the original file. macOS includes `hexdump`:
+
+```sh
+hexdump -C defines.h
+```
+
+```
+00000000  23 69 66 6e 64 65 66 20  5f 44 45 46 49 4e 45 53  |#ifndef _DEFINES|
+00000010  5f 48 5f 49 4e 43 4c 55  44 45 44 5f 0a 23 64 65  |_H_INCLUDED_.#de|
+00000020  66 69 6e 65 20 5f 44 45  46 49 4e 45 53 5f 48 5f  |fine _DEFINES_H_|
+00000030  49 4e 43 4c 55 44 45 44  5f 0a 0a 23 64 65 66 69  |INCLUDED_..#defi|
+   :
+000000c0  65 64 20 6c 6f 6e 67 20  20 75 69 6e 74 33 32 3b  |ed long  uint32;|
+000000d0  0a 0a 23 65 6e 64 69 66  0a                       |..#endif.|
+000000d9
+```
+
+The contents match. The size is `0x100` (256) instead of 217 (`0xd9`), and the end is filled with `0x1a`: XMODEM sends whole 128-byte blocks and pads the last one with EOF. This doesn't matter for downloading executables.
+
+## Assembler Programming (Section 4.5)
+
+The OS is written in C as much as possible, but three parts must be in assembler: **startup**, **interrupt entry and exit**, and **thread dispatch**. This section reads the assembler that gcc produces for the Cortex-M33.
+
+### The stack (4.5.1)
+
+Local (automatic) variables only need to exist while their function runs. A **stack** manages this: a pointer (the **stack pointer**) marks how much of a reserved area is in use; a function call moves the pointer to take space (a **stack frame**), and returning moves it back. The compiler generates this code automatically. The Cortex-M33 stack grows toward smaller addresses, the same as the H8.
+
+### Assembler, registers, and the program counter (4.5.2–4.5.4)
+
+The CPU executes machine code: numbers that mean instructions. Instructions are simple: load a value from memory into a register, add registers, store a register to memory, and so on. A RISC CPU like the Cortex-M33 can't operate on memory directly, so `c = a + b` becomes "load, load, add, store". Reading memory into a register is a **load**, and writing a register to memory is a **store**.
+
+These are the **CPU registers** (not the controller registers from step 2):
+
+| Role | H8/300H | Cortex-M33 |
+|---|---|---|
+| General-purpose registers | ER0–ER6 (32-bit) | R0–R12 (32-bit) |
+| Stack pointer (SP) | ER7 | R13 (`sp`) |
+| Return address | On the stack (pushed by `jsr`) | R14, the link register (`lr`) |
+| Program counter (PC) | PC | R15 (`pc`) |
+
+The **program counter** holds the address of the instruction being executed. A jump (branch) instruction just writes a new value into it.
+
+### Mnemonics and assembler (4.5.5)
+
+An instruction is made of an **opcode** (what to do) and **operands** (registers, addresses, values). Writing machine code as numbers is hard to read, so each opcode gets a short name, a **mnemonic** (`ldr`, `str`, `add`, ...). Code written with mnemonics is **assembly language**; converting it to machine code is **assembling**, done by the **assembler**; and converting machine code back is **disassembling**.
+
+### Arm assembler (4.5.6)
+
+As in the book, add a small function and look at the disassembled result. This is a temporary experiment; remove it afterwards. Add `func()` to `lib.c` (`volatile` keeps the compiler from optimizing it away) and call `func(1, 2);` from `main()` after `init()`:
+
+```c
+int func(int a, int b)
+{
+  volatile int c;
+  c = a + b;
+  return c;
+}
+```
+
+Disassemble the final executable with the Arm toolchain's `objdump`:
+
+```sh
+arm-none-eabi-objdump -d kzload.elf
+```
+
+```
+10000478 <main>:
+   :
+1000049e:	2102      	movs	r1, #2
+100004a0:	2001      	movs	r0, #1
+100004a2:	f7ff ff3d 	bl	10000320 <func>
+   :
+
+10000320 <func>:
+10000320:	b082      	sub	sp, #8
+10000322:	4408      	add	r0, r1
+10000324:	9001      	str	r0, [sp, #4]
+10000326:	9801      	ldr	r0, [sp, #4]
+10000328:	b002      	add	sp, #8
+1000032a:	4770      	bx	lr
+```
+
+The call in `main()`:
+
+| Instruction | Meaning |
+|---|---|
+| `movs r1, #2` | Second argument (`b = 2`) in `r1` |
+| `movs r0, #1` | First argument (`a = 1`) in `r0` |
+| `bl 10000320 <func>` | Call `func()`: jump there and save the return address in `lr` |
+
+`func()` itself:
+
+| Instruction | Meaning |
+|---|---|
+| `sub sp, #8` | Take 8 bytes on the stack for `c` (kept a multiple of 8, as the Arm ABI requires for the stack) |
+| `add r0, r1` | `r0 = r0 + r1`, that is `a + b` |
+| `str r0, [sp, #4]` | Store the result into `c` on the stack |
+| `ldr r0, [sp, #4]` | Load `c` back into `r0` as the return value (redundant, but `volatile` forces it) |
+| `add sp, #8` | Release the stack space |
+| `bx lr` | Return to the address in `lr` |
+
+Differences from the book's H8 listing:
+
+| | Book (H8) | Pico 2 H (Cortex-M33) |
+|---|---|---|
+| Arguments | `r0`, `r1` | `r0`, `r1` |
+| Return value | `r0` | `r0` |
+| Call / return | `jsr` (return address on the stack) / `rts` | `bl` (return address in `lr`) / `bx lr` |
+| Frame pointer | `er6` saved and used | Not used (gcc omits it with `-Os`) |
+| Stack access | `@(0xfffe:16,er6)` (displacement from `er6`) | `[sp, #4]` (offset from `sp`) |
+| Immediate values | `#2` | `#2` |
+| Byte order | Big endian | Little endian |
+| Function addresses | Even | Even in the listing; the Thumb bit is added when the address is used as a pointer |
+
+- **Machine code:** `movs r1, #2` is `2102`, a 16-bit Thumb instruction. In memory it is stored little endian, as the bytes `02 21`.
+- **Reading tip (from the book):** Don't follow every instruction; guess the purpose of each part. The start of a function usually takes stack space and saves registers; the end restores them and returns.
+
+### Registers with fixed roles (4.5.7)
+
+`sp`, `lr`, and `pc` have roles defined by the CPU. Which registers carry arguments and return values is decided by the **ABI** (Application Binary Interface) for each CPU, so code from compilers that follow the same ABI can be linked together. On Arm, this is the AAPCS:
+
+| Registers | Role (AAPCS) |
+|---|---|
+| `r0`–`r3` | First four arguments; `r0` also holds the return value |
+| `r4`–`r11` | Must be preserved by the called function |
+| `r12` | Scratch register |
+| `r13` (`sp`), `r14` (`lr`), `r15` (`pc`) | Stack pointer, link register, program counter |
+
+### Startup (4.5.8)
+
+`startup.s` from step 3:
+
+```asm
+start:
+	ldr	r0, =_stack
+	mov	sp, r0
+	bl	main
+1:	b	1b
+```
+
+- **Labels:** `start:` is a **label**; it stands for its address and is also a symbol.
+- **Stack pointer first:** C code uses the stack, so `sp` must be set before calling `main()`. `_stack` comes from the linker script.
+- **`1:` and `1b`:** `1b` means the nearest `1:` label **b**ackward (`1f` would mean forward). `b 1b` jumps to itself, an infinite loop that stops the CPU from running into random code if `main()` ever returns. These local labels work the same way in the GNU assembler for Arm.
+
+## Summary
+
+The boot loader now accepts commands and can download a file over serial with XMODEM. The next step loads the downloaded executable (ELF) into memory.
