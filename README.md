@@ -3400,3 +3400,169 @@ The entry point is now `0x20001101` because `ram` moved (see 7.3.6).
 ## Summary
 
 Interrupts now work: kzload's vector table sends exceptions and the UART IRQ to `intr.S`, which calls the handler the OS registered in the software interrupt vectors. The boot loader is now almost finished; the next step starts the OS itself, beginning with threads.
+
+# Step 8: Implementing Threads
+
+## Overview (8.1)
+
+A single main loop that polls for work gets messy as soon as one task takes a long time. While it runs, everything else stops, unless each task saves its own state and returns to the loop every so often. An OS solves this in one place:
+
+- Each service becomes a **task**, written as if it had the CPU to itself, and runs as a **thread**.
+- The OS stops a thread, saves its **context** (the registers and stack pointer), picks the next thread (**scheduling**) and restores that thread's context (**dispatch**).
+- Threads are switched from interrupts, because an interrupt already stops the running code and saves its registers. The OS is the code that runs after the interrupt handler.
+- A thread asks the OS for a service with a **system call**. The call raises a software interrupt, so the OS always runs "on the other side" of an interrupt.
+
+Each thread needs its own stack. Its context is just the stack pointer, because the interrupt entry has already pushed every register onto that stack.
+
+## Book vs Pico 2 H
+
+| | Book (H8/3069F) | Pico 2 H (Cortex-M33) |
+|---|---|---|
+| System call instruction | `trapa #0` (vector 8) | `svc #0` (SVCall, vector 11) |
+| Frame saved by the CPU | PC, CCR | r0–r3, r12, lr, pc, xPSR |
+| Frame saved by `intr.S` | er0–er6 | r4–r12, lr (EXC_RETURN) |
+| Dispatch | restore er0–er6, then `rte` | restore r4–r12 and lr, then `bx lr` |
+| First dispatch (from `kz_start()`) | the same `rte` | done by hand, because `main()` is not inside an exception |
+| Interrupts while threads run | enabled by the CCR value on the stack | enabled with `cpsie i` at the first dispatch (`svc` with interrupts disabled would cause a HardFault) |
+| Argument of `thread_init()` | ER0 | r0 |
+
+## Changes
+
+| | Files |
+|---|---|
+| Bootloader (final version) | [`ld.scr`](08/bootload/ld.scr), [`startup.s`](08/bootload/startup.s), [`vector.c`](08/bootload/vector.c), [`intr.S`](08/bootload/intr.S) |
+| OS: new | [`kozos.h`](08/os/kozos.h), [`kozos.c`](08/os/kozos.c): threads<br>[`syscall.h`](08/os/syscall.h), [`syscall.c`](08/os/syscall.c): system call API<br>[`test08_1.c`](08/os/test08_1.c): test program |
+| OS: modified | [`ld.scr`](08/os/ld.scr), [`startup.s`](08/os/startup.s), [`defines.h`](08/os/defines.h), [`main.c`](08/os/main.c), [`Makefile`](08/os/Makefile) |
+
+### Stacks (8.2.1, 8.2.3)
+
+There are three kinds of stack: the **boot stack** (start-up), the **interrupt stack** (interrupt handling) and one **user stack** per thread.
+
+```ld
+	userstack(rw)	: o = 0x2007c000, l = 0x000000 /* thread stacks (up to 0x20080000) */
+	bootstack(rw)	: o = 0x20082000, l = 0x000000 /* end of SRAM */
+	intrstack(rw)	: o = 0x20082000, l = 0x000000 /* end of SRAM */
+```
+
+- The bootloader defines `bootstack` and `intrstack`, and the OS also defines `userstack`. Thread stacks are taken upward from `userstack`, so there is room for 16KB, up to kzload's data at `0x20080000`.
+- In `ld.scr` the symbol is `userstack` with no underscore. The H8 compiler adds `_` to C names; ARM gcc does not.
+
+[`intr.S`](08/bootload/intr.S) now saves the registers on the thread's stack and then switches to the interrupt stack:
+
+```asm
+	push	{r4-r12, lr}	/* Save the registers the CPU didn't save */
+	mov	r1, sp		/* 2nd argument: interrupted stack pointer */
+	ldr	r0, =_intrstack
+	mov	sp, r0		/* Use the interrupt stack */
+	push	{r0, r1}	/* Save the old stack pointer (r0: padding) */
+	movs	r0, #\type
+	bl	interrupt
+	pop	{r0, r1}
+	mov	sp, r1		/* Restore the old stack pointer */
+	pop	{r4-r12, lr}
+	bx	lr
+```
+
+- **Why the step 7 OS no longer works**, as in the book: its stack also ends at `0x20082000`, so the interrupt stack overwrites it.
+- **Cortex-M has its own way**: two stack pointers, MSP for handlers and PSP for threads, and the CPU switches between them by itself. This port keeps the book's design (MSP only, switched by software) so that the code matches the book.
+
+### Dispatch (8.2.4)
+
+`dispatch(&context)` in [`startup.s`](08/os/startup.s) loads the thread's stack pointer and undoes what `intr.S` did:
+
+```asm
+dispatch:
+	ldr	r0, [r0]	/* r0 = the thread's stack pointer */
+	mrs	r1, ipsr	/* Exception number (0 = thread mode) */
+	cbz	r1, 1f
+	mov	sp, r0
+	pop	{r4-r12, lr}	/* Restore the registers saved by intr.S */
+	bx	lr		/* Return from the exception: the CPU restores the rest */
+1:	...			/* First dispatch from kz_start() */
+```
+
+- **`bx lr` only acts as an exception return inside an exception.** `kz_start()` is called from `main()` in thread mode, so the first dispatch (`1:`) pops the frame by hand, enables interrupts and jumps to the thread with `bx r12`.
+
+### The OS (8.2.5–8.2.13)
+
+[`kozos.c`](08/os/kozos.c) follows the book: the TCB `kz_thread`, the ready queue (`getcurrent()`/`putcurrent()`), `thread_run()`, `thread_exit()`, `setintr()`, the system call handling, `schedule()` (round robin), `thread_intr()` and `kz_start()`.
+
+The only CPU-dependent parts are the initial stack frame built by `thread_run()` and the system call instruction.
+
+```c
+  /* Frame pushed by the CPU on exception entry */
+  *(--sp) = 0x01000000;                    /* xPSR: Thumb bit */
+  *(--sp) = (uint32)thread_init & ~1UL;    /* PC: the thread starts here */
+  *(--sp) = (uint32)thread_end;            /* LR */
+  *(--sp) = 0; /* R12 */
+  *(--sp) = 0; /* R3 */
+  *(--sp) = 0; /* R2 */
+  *(--sp) = 0; /* R1 */
+  *(--sp) = (uint32)thp; /* R0: argument of thread_init() */
+
+  /* Frame pushed by intr.S */
+  *(--sp) = 0xfffffff9; /* LR: EXC_RETURN (thread mode, main stack) */
+  for (i = 12; i >= 4; i--)
+    *(--sp) = 0; /* R12-R4 */
+```
+
+- **xPSR must have the Thumb bit (bit 24) set.** Cortex-M only runs Thumb code, and returning with the bit clear causes a fault.
+- **The stacked PC has bit 0 cleared.** Function addresses carry the Thumb bit (`...1`), but on an exception return bit 0 of the PC must be 0.
+- **`0xfffffff9`** means "return to thread mode and use the main stack (MSP)". It is the value the CPU itself puts in `lr` when a thread is interrupted.
+
+```c
+void kz_syscall(kz_syscall_type_t type, kz_syscall_param_t *param)
+{
+  current->syscall.type = type;
+  current->syscall.param = param;
+  __asm__ volatile ("svc #0" ::: "memory"); /* Raise the SVCall exception */
+}
+```
+
+### Using the OS (8.2.14–8.2.16)
+
+- [`defines.h`](08/os/defines.h) adds `kz_thread_id_t`, `kz_func_t` and `kz_handler_t`.
+- [`main.c`](08/os/main.c) calls `kz_start(start_threads, "start", 0x100, 0, NULL)`. The initial thread starts the `command` thread with `kz_run()` and then ends.
+- [`test08_1.c`](08/os/test08_1.c) is the `echo`/`exit` command loop, now running as a thread.
+- In the [`Makefile`](08/os/Makefile), add `kozos.o syscall.o test08_1.o` to `OBJS`.
+
+A stack size of 0x100 is enough: the deepest path of the `command` thread uses about 90 bytes, plus 72 bytes for an interrupt frame.
+
+## Running the Program (8.3)
+
+This is the last time the bootloader changes, so write kzload once more:
+
+```sh
+cd 08/bootload
+make
+make image
+make write
+```
+
+Then build the OS, `load` it from minicom and `run`:
+
+```sh
+cd ../os
+make
+```
+
+```
+kzload> run
+starting from entry point: 20001101
+kozos boot succeed!
+start EXIT.
+test08_1 started.
+> echo test
+ test
+> exit
+test08_1 exit.
+command EXIT.
+system error!
+```
+
+- `start EXIT.`: the initial thread returns after starting `command`, and ends through `thread_end()` → `kz_exit()`.
+- `system error!`: once `command` exits, no thread is ready, so `schedule()` calls `kz_sysdown()`.
+
+## Summary
+
+The OS now has threads: a task is written as its own program and runs on the OS. Context switching happens only in the interrupt entry (`intr.S`) and in `dispatch()`, and the rest of the OS is plain C. From now on only the OS changes; the bootloader is finished.
