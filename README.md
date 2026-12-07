@@ -3817,3 +3817,122 @@ If your compiler places `freearea` somewhere else, add the same offsets to your 
 ## Summary
 
 The OS now manages memory as well as CPU time, using fixed-size pools that allocate and free in constant time. Many other designs exist, trading speed, memory efficiency and debugging features against each other, but they all build on the same ideas.
+
+# Step 11: Inter-task Communication
+
+## Overview (11.1–11.2)
+
+- **System tasks**: an embedded OS keeps the kernel small. Services such as a file system or a device driver run as ordinary threads (**system tasks**), and **user tasks** ask them for work through **inter-task communication**.
+- **Reentrancy**: KOZOS is preemptive, so a thread can be switched out in the middle of a function, and another thread may then run the same function. If the function uses a `static` buffer or drives a device (for example `serial_send_byte()`), the first thread finds its data changed. This is a timing-dependent bug and is hard to find.
+- **Ways to avoid it**:
+  - virtual memory (processes instead of threads; needs an MMU and does not suit an embedded OS);
+  - putting the service in the kernel (the kernel grows);
+  - making the function **reentrant** (no `static` or global variables);
+  - **exclusion** (disable interrupts, locks, semaphores, mutexes; keep disabled sections short);
+  - a design where reentry cannot happen (for example with priorities);
+  - **making the service a thread**, so that only one thread ever touches the resource.
+- **KOZOS messages**: one `int` and one `char *` per message, sent to a **message box** that queues them. `kz_recv()` **blocks** until a message arrives. Messages also let threads **synchronize** (wait for each other).
+
+## Book vs Pico 2 H
+
+The code is plain C, so it is the same as the book except for one detail:
+
+| | Book (H8/3069F) | Pico 2 H (Cortex-M33) |
+|---|---|---|
+| `long dummy[1]` in `kz_msgbox` | needed: the size must be a power of two, otherwise array indexing calls `__mulsi3`, which the H8 build does not have | **not needed**: Cortex-M33 has a 32-bit multiply instruction |
+| `int` in a message | 2 bytes | 4 bytes |
+
+## Changes
+
+| | Files |
+|---|---|
+| New | [`test11_1.c`](11/os/test11_1.c), [`test11_2.c`](11/os/test11_2.c): sample programs |
+| Modified | [`defines.h`](11/os/defines.h), [`syscall.h`](11/os/syscall.h), [`syscall.c`](11/os/syscall.c), [`kozos.h`](11/os/kozos.h), [`kozos.c`](11/os/kozos.c), [`main.c`](11/os/main.c), [`Makefile`](11/os/Makefile) |
+| Removed | `test10_1.c` (no longer built) |
+
+### Message IDs and system calls (11.3.1–11.3.2)
+
+[`defines.h`](11/os/defines.h) defines the message box IDs:
+
+```c
+typedef enum {
+  MSGBOX_ID_MSGBOX1 = 0,
+  MSGBOX_ID_MSGBOX2,
+  MSGBOX_ID_NUM
+} kz_msgbox_id_t;
+```
+
+```c
+int kz_send(kz_msgbox_id_t id, int size, char *p);
+kz_thread_id_t kz_recv(kz_msgbox_id_t id, int *sizep, char **pp);
+```
+
+`kz_recv()` stores the `size` and `p` from `kz_send()` in `*sizep` and `*pp` (skipped if NULL), and returns the sender's thread ID. [`syscall.h`](11/os/syscall.h) and [`syscall.c`](11/os/syscall.c) add `KZ_SYSCALL_TYPE_SEND`/`RECV` in the same way as before.
+
+### Sending and receiving (11.3.3)
+
+In [`kozos.c`](11/os/kozos.c):
+
+- `kz_msgbuf` (**message buffer**) holds one message: `next`, `sender`, `size` and `p`. `kz_msgbox` holds the waiting thread (`receiver`) and the **message queue** (`head`, `tail`). There is one box per ID in `msgboxes[]`.
+- `sendmsg()` allocates a buffer with `kzmem_alloc()` and adds it to the tail of the queue. `recvmsg()` takes the head, writes the results into the receiver's system call parameters, clears `receiver` and frees the buffer. The queue works like the ready queue (`getcurrent()`/`putcurrent()`).
+- `thread_send()` queues the message. If a thread is waiting, it receives the message at once and goes back to the ready queue.
+- `thread_recv()` registers the caller as `receiver`. If the queue is empty, it just returns, so the thread stays out of the ready queue and sleeps (the call **blocks**). Otherwise it receives at once and stays ready.
+- `kz_start()` clears `msgboxes[]`.
+
+### Sample program (11.3.4)
+
+- [`test11_1.c`](11/os/test11_1.c) (priority 1) receives two messages from `MSGBOX1`, then sends two to `MSGBOX2`.
+- [`test11_2.c`](11/os/test11_2.c) (priority 2) does the opposite.
+- Each pair is first a string in static memory, then a string allocated with `kz_kmalloc()`. The receiver frees the allocated one.
+
+This shows both cases:
+- `kz_recv()` before `kz_send()`: the receiver blocks and wakes up when the message is sent.
+- `kz_send()` before `kz_recv()`: the message waits in the box and is received without blocking.
+
+In [`main.c`](11/os/main.c), start `test11_1` with priority 1 and `test11_2` with priority 2. In the [`Makefile`](11/os/Makefile), use `kozos.o syscall.o memory.o test11_1.o test11_2.o`.
+
+## Running the Program (11.4)
+
+```sh
+cd 11/os
+make
+```
+
+```
+kzload> run
+starting from entry point: 20001101
+kozos boot succeed!
+test11_1 started.
+test11_1 recv in.
+test11_2 started.
+test11_2 send in.
+test11_1 recv out.
+static memory
+test11_1 recv in.
+test11_2 send out.
+test11_2 send in.
+test11_1 recv out.
+allocated memory
+test11_1 send in.
+test11_1 send out.
+test11_1 send in.
+test11_1 send out.
+test11_1 exit.
+test11_1 EXIT.
+test11_2 send out.
+test11_2 recv in.
+test11_2 recv out.
+static memory
+test11_2 recv in.
+test11_2 recv out.
+allocated memory
+test11_2 exit.
+test11_2 EXIT.
+```
+
+- `test11_1` has the higher priority, so it runs first and blocks in `kz_recv()`. When `test11_2` sends, `test11_1` becomes ready and runs at once.
+- `test11_1` sends both messages without blocking and exits. The messages stay in `MSGBOX2`, and `test11_2` receives them in order without blocking.
+
+## Summary
+
+Threads can now exchange messages and synchronize with each other. With inter-task communication, heavy services can be moved out of the kernel into system tasks (a **microkernel**), instead of putting everything in the kernel (a **monolithic kernel**).
