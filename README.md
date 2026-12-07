@@ -2252,3 +2252,468 @@ start:
 ## Summary
 
 The boot loader now accepts commands and can download a file over serial with XMODEM. The next step loads the downloaded executable (ELF) into memory.
+
+# Step 5: Parsing the ELF Format
+
+## Object File Formats (Section 5.1)
+
+So far we've called the file built by `make` an "executable file". It isn't just a raw image of memory: it has headers and a defined layout. Such a layout is called an **object file format**. Old examples are a.out, the MS-DOS EXE format, and COFF. The most common one today is **ELF**.
+
+## The ELF Format (Section 5.2)
+
+gcc writes its output (object files and executables) in ELF unless told otherwise. ELF is flexible: it describes sections and segments separately, keeps VA and PA apart, and supports 32/64-bit and both endiannesses.
+
+To load a program into memory, the boot loader only needs the **segment** information, so that's the focus here.
+
+| | Book (H8/3069F) | Pico 2 H (RP2350) |
+|---|---|---|
+| ELF class | 32-bit (ELF32) | 32-bit (ELF32) |
+| Endianness | Big endian | Little endian |
+| Machine | Renesas H8/300 | ARM |
+
+### Sections and segments (5.2.1)
+
+- **Section:** used by the **linker**. When object files are linked, sections of the same kind (`.text`, `.data`, `.bss`, ...) are merged into one. Object files already have sections.
+- **Segment:** used by the **loader**, the program that expands an executable into memory (kzload is a kind of loader; one that reads ELF is an **ELF loader**). Segments are created by linking, so object files don't have them.
+
+A loader looks at the segment information and copies each segment into memory as described. Sections are for the linker; segments are for the loader.
+
+### The structure of an ELF file (5.2.2)
+
+```
++---------------------------+
+| ELF header                |  <- file type, CPU, where the two tables are
++---------------------------+
+| Program header table      |  <- one program header per segment
++---------------------------+
+| Section / segment contents|
+|   ...                     |
++---------------------------+
+| Section header table      |  <- one section header per section
++---------------------------+
+```
+
+- The **ELF header** is at the start of the file. It tells where the two tables are and how many entries they have.
+- Each **section header** gives a section's start position and size; each **program header** does the same for a segment.
+- Sections and segments are independent: they don't need to be contiguous, can overlap, and don't need a one-to-one match. In practice, a segment usually groups several sections with similar roles so they can be loaded together.
+
+### The ELF header (5.2.3)
+
+`readelf -a` shows the header. This is the step 4 `kzload.elf` (your numbers may differ slightly, depending on the compiler version):
+
+```
+$ arm-none-eabi-readelf -a kzload.elf
+ELF Header:
+  Magic:   7f 45 4c 46 01 01 01 00 00 00 00 00 00 00 00 00 
+  Class:                             ELF32
+  Data:                              2's complement, little endian
+  Version:                           1 (current)
+  OS/ABI:                            UNIX - System V
+  ABI Version:                       0
+  Type:                              EXEC (Executable file)
+  Machine:                           ARM
+  Version:                           0x1
+  Entry point address:               0x10000101
+  Start of program headers:          52 (bytes into file)
+  Start of section headers:          10040 (bytes into file)
+  Flags:                             0x5000200, Version5 EABI, soft-float ABI
+  Size of this header:               52 (bytes)
+  Size of program headers:           32 (bytes)
+  Number of program headers:         3
+  Size of section headers:           40 (bytes)
+  Number of section headers:         11
+  Section header string table index: 10
+```
+
+The first 16 bytes are identification bytes, stored byte by byte so they can be read before the bit width and endianness are known:
+
+| Offset | readelf | Meaning | Book (H8) | Pico 2 H |
+|---|---|---|---|---|
+| 0–3 | Magic | `0x7f 'E' 'L' 'F'` (**magic number**) | same | same |
+| 4 | Class | 1 = 32-bit, 2 = 64-bit | 1 | 1 |
+| 5 | Data | 1 = little endian, 2 = big endian | **2** | **1** |
+| 6 | Version | ELF version | 1 | 1 |
+| 7 | OS/ABI | OS type | 0 | 0 |
+| 8 | ABI Version | OS version | 0 | 0 |
+| 9–15 | – | Reserved (unused) | 0 | 0 |
+
+A **magic number** is a fixed value at the start of a file that identifies its type. Unused bytes kept for future extensions are called a **reserved area**.
+
+The rest of the header (32-bit ELF):
+
+| readelf | Size | Meaning | Book (H8) | Pico 2 H |
+|---|---|---|---|---|
+| Type | 2 | File type (2 = executable) | EXEC | EXEC |
+| Machine | 2 | CPU architecture | H8/300 (46) | **ARM (40)** |
+| Version | 4 | ELF version | 1 | 1 |
+| Entry point address | 4 | Start address | `0x100` | `0x10000101` |
+| Start of program headers | 4 | Position of the program header table | 52 | 52 |
+| Start of section headers | 4 | Position of the section header table | 2256 | 10040 |
+| Flags | 4 | CPU-specific flags | `0x810000` | `0x5000200` (EABI version 5, soft-float) |
+| Size of this header | 2 | ELF header size | 52 | 52 |
+| Size of program headers | 2 | Size of one program header | 32 | 32 |
+| Number of program headers | 2 | Number of program headers | 3 | 3 |
+| Size of section headers | 2 | Size of one section header | 40 | 40 |
+| Number of section headers | 2 | Number of section headers | 9 | 11 |
+| Section header string table index | 2 | Section that holds the section names | 6 | 10 |
+
+- **Entry point ends in 1:** `start` is at `0x10000100`, but the entry point is `0x10000101`. Bit 0 is the Thumb bit (step 1), the same as in the vector table.
+
+### The section header table (5.2.4)
+
+```
+Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            00000000 000000 000000 00      0   0  0
+  [ 1] .vectors          PROGBITS        10000000 001000 00001c 00  WA  0   0  4
+  [ 2] .text             PROGBITS        10000100 001100 0004a8 00  AX  0   0  4
+  [ 3] .rodata           PROGBITS        100005a8 0015a8 0000a0 00   A  0   0  4
+  [ 4] .data             PROGBITS        20080000 002000 000004 00  WA  0   0  4
+  [ 5] .bss              NOBITS          20080004 002004 000014 00  WA  0   0  4
+  [ 6] .comment          PROGBITS        00000000 002004 000026 01  MS  0   0  1
+  [ 7] .ARM.attributes   ARM_ATTRIBUTES  00000000 00202a 000032 00      0   0  1
+  [ 8] .symtab           SYMTAB          00000000 00205c 000500 10      9  46  4
+  [ 9] .strtab           STRTAB          00000000 00255c 000186 00      0   0  1
+  [10] .shstrtab         STRTAB          00000000 0026e2 000056 00      0   0  1
+```
+
+| readelf | Size | Meaning |
+|---|---|---|
+| Name | 4 | Section name (position of the string in `.shstrtab`) |
+| Type | 4 | Section type |
+| Flg | 4 | Flags (W = write, A = alloc, X = execute) |
+| Addr | 4 | Address (VA) |
+| Off | 4 | Position in the file |
+| Size | 4 | Size |
+| Lk / Inf / Al / ES | 4 each | Linked section, extra info, alignment, entry size |
+
+- **[Nr]** is the section number (the index in the table).
+- **Name** holds only a 4-byte position. Names have variable length, so they are kept together in the `.shstrtab` section, whose number is the header's *Section header string table index*.
+- **Addr** is the address where the section runs, that is, the VA. `.text` runs in flash (`0x10000100`) and `.data` runs in SRAM (`0x20080000`).
+- **Off / Size** tell which bytes of the file belong to the section. `.text` is `0x4a8` bytes starting at byte `0x1100`.
+
+Compared to the book, the Pico build also has `.comment` (the compiler version) and `.ARM.attributes` (Arm build attributes, such as the CPU and float ABI). Neither is loaded into memory.
+
+### The program header table (5.2.5)
+
+```
+Program Headers:
+  Type           Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align
+  LOAD           0x001000 0x10000000 0x10000000 0x0001c 0x0001c RW  0x1000
+  LOAD           0x001100 0x10000100 0x10000100 0x00548 0x00548 R E 0x1000
+  LOAD           0x002000 0x20080000 0x10000648 0x00004 0x00018 RW  0x1000
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .vectors 
+   01     .text .rodata 
+   02     .data .bss
+```
+
+| readelf | Size | Meaning |
+|---|---|---|
+| Type | 4 | Segment type (LOAD = loaded into memory) |
+| Offset | 4 | Position in the file |
+| VirtAddr | 4 | Virtual address (VA) |
+| PhysAddr | 4 | Physical address (PA) |
+| FileSiz | 4 | Size in the file |
+| MemSiz | 4 | Size in memory |
+| Flg | 4 | Flags (R = read, W = write, E = execute) |
+| Align | 4 | Alignment |
+
+What the three segments show:
+
+| Segment | Sections | VA vs PA | FileSiz vs MemSiz |
+|---|---|---|---|
+| 00 | `.vectors` | VA = PA (flash) | Equal |
+| 01 | `.text` `.rodata` | VA = PA (flash) | Equal |
+| 02 | `.data` `.bss` | **VA ≠ PA**: VA in SRAM, PA in flash (step 3) | **MemSiz is larger**: `.bss` takes memory but has no bytes in the file |
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| Segments | 3 | 3 |
+| First segment | `.vectors` at `0x0` | `.vectors` (+ IMAGE_DEF block) at `0x10000000` |
+| Data segment VA / PA | `0xffffc20` / `0x7ec` | `0x20080000` / `0x10000648` |
+| Align | `0x1` | `0x1000` (the linker's default page size for Arm) |
+| Meaning of R/W/E | None (no memory protection) | None for now: the Cortex-M33 has an MPU, but kzload doesn't use it |
+
+Flags matter on CPUs with memory protection: a loader can mark a segment read-only before starting the program. The RP2350's Cortex-M33 has an **MPU** (memory protection unit), so it could use them, but this port, like the book, ignores them.
+
+## Expanding Memory Using the Program Headers (Section 5.3)
+
+This step adds ELF parsing. For now it only parses and prints the program headers; the next step actually loads the segments. Section headers aren't needed for loading, so they aren't parsed.
+
+| | Files |
+|---|---|
+| Added | `elf.h`, `elf.c` (ELF parsing) |
+| Changed | `main.c` (adds the `run` command), `Makefile` |
+
+### The ELF parser (5.3.1)
+
+`elf.h`:
+
+```c
+#ifndef _ELF_H_INCLUDED_
+#define _ELF_H_INCLUDED_
+
+int elf_load(char *buf);
+
+#endif
+```
+
+`elf.c` defines one struct for the ELF header and one for a program header. Casting a pointer to the buffer to `struct elf_header *` lets the code read the fields by name. This is a common way to parse a file format.
+
+```c
+#include "defines.h"
+#include "elf.h"
+#include "lib.h"
+
+/* ELF header (32-bit ELF; long is 4 bytes and short is 2 bytes on Arm) */
+struct elf_header {
+  struct {
+    unsigned char magic[4];     /* Magic number: 0x7f 'E' 'L' 'F' */
+    unsigned char class;        /* 32-bit / 64-bit */
+    unsigned char format;       /* Endianness */
+    unsigned char version;      /* ELF format version */
+    unsigned char abi;          /* OS type */
+    unsigned char abi_version;  /* OS version */
+    unsigned char reserve[7];   /* Reserved (unused) */
+  } id;
+  short type;                   /* File type */
+  short arch;                   /* CPU type */
+  long version;                 /* ELF format version */
+  long entry_point;             /* Start address */
+  long program_header_offset;   /* Position of the program header table */
+  long section_header_offset;   /* Position of the section header table */
+  long flags;                   /* Flags */
+  short header_size;            /* Size of the ELF header */
+  short program_header_size;    /* Size of one program header */
+  short program_header_num;     /* Number of program headers */
+  short section_header_size;    /* Size of one section header */
+  short section_header_num;     /* Number of section headers */
+  short section_name_index;     /* Section that holds the section names */
+};
+
+/* Program header */
+struct elf_program_header {
+  long type;          /* Segment type */
+  long offset;        /* Position in the file */
+  long virtual_addr;  /* Virtual address (VA) */
+  long physical_addr; /* Physical address (PA) */
+  long file_size;     /* Size in the file */
+  long memory_size;   /* Size in memory */
+  long flags;         /* Flags */
+  long align;         /* Alignment */
+};
+
+/* Check the ELF header */
+static int elf_check(struct elf_header *header)
+{
+  if (memcmp(header->id.magic, "\x7f" "ELF", 4))
+    return -1;
+
+  if (header->id.class   != 1) return -1; /* ELF32 */
+  if (header->id.format  != 1) return -1; /* Little endian (the book: 2 = big endian) */
+  if (header->id.version != 1) return -1; /* version 1 */
+  if (header->type       != 2) return -1; /* Executable file */
+  if (header->version    != 1) return -1; /* version 1 */
+
+  /* Arm (EM_ARM = 40). The book checks for H8/300 (46) or H8/300H (47) */
+  if (header->arch != 40) return -1;
+
+  return 0;
+}
+
+/* Load segment by segment */
+static int elf_load_program(struct elf_header *header)
+{
+  int i;
+  struct elf_program_header *phdr;
+
+  for (i = 0; i < header->program_header_num; i++) {
+    /* Get the program header */
+    phdr = (struct elf_program_header *)
+      ((char *)header + header->program_header_offset +
+       header->program_header_size * i);
+
+    if (phdr->type != 1) /* Loadable segment (PT_LOAD)? */
+      continue;
+
+    /* For now, print the segment information instead of loading it */
+    putxval(phdr->offset,        6); puts(" ");
+    putxval(phdr->virtual_addr,  8); puts(" ");
+    putxval(phdr->physical_addr, 8); puts(" ");
+    putxval(phdr->file_size,     5); puts(" ");
+    putxval(phdr->memory_size,   5); puts(" ");
+    putxval(phdr->flags,         2); puts(" ");
+    putxval(phdr->align,         2); puts("\n");
+  }
+
+  return 0;
+}
+
+/* Parse an ELF file */
+int elf_load(char *buf)
+{
+  struct elf_header *header = (struct elf_header *)buf;
+
+  if (elf_check(header) < 0) /* Check the ELF header */
+    return -1;
+
+  if (elf_load_program(header) < 0) /* Load segment by segment */
+    return -1;
+
+  return 0;
+}
+```
+
+Changes from the book:
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| Endianness check (`id.format`) | `2` (big endian) | `1` (little endian) |
+| Machine check (`arch`) | `46` or `47` (H8/300, H8/300H) | `40` (ARM) |
+| `long` / `short` | 4 / 2 bytes | 4 / 2 bytes (same, so the structs match ELF32 as is) |
+
+- **Same struct layout:** Every field falls on its natural alignment (the 2-byte fields start at offsets 16 and 18, the 4-byte fields at 20 and after), so gcc adds no padding and `sizeof(struct elf_header)` is 52 on both CPUs.
+- **Byte order:** The struct reads values in the CPU's own byte order. That's why the endianness check matters: a big-endian ELF read on the little-endian Cortex-M33 would give wrong values.
+
+### Adding the run command (5.3.2)
+
+`run` passes the buffer to `elf_load()`. For now it only parses the file; the next step extends it to load and jump to the program, hence the name "run".
+
+```diff
+ #include "xmodem.h"
++#include "elf.h"
+ #include "lib.h"
+ ...
+       dump(loadbuf, size);
++    } else if (!strcmp(buf, "run")) { /* Run an ELF file */
++      elf_load(loadbuf); /* Load (expand) it into memory */
+     } else {
+       puts("unknown.\n");
+     }
+```
+
+Note the two meanings of "load": the `load` command *downloads* a file over XMODEM, and `elf_load()` *loads (expands)* it into memory.
+
+### Makefile changes (5.3.3)
+
+```make
+OBJS  = vector.o startup.o main.o board.o
+OBJS += lib.o serial.o xmodem.o elf.o
+```
+
+### Why is the section header table at the end? (5.3.4)
+
+The program header table is right after the ELF header, but the section header table is at the end of the file. The book's explanation:
+
+- **Program headers at the front:** kzload saves the whole file in a buffer and then expands it, so it can only receive files up to the buffer size (128KB on the Pico, at `0x20060000`). A loader that expands segments directly as the file arrives needs to know where each segment goes before the data comes, so the program headers must be near the start.
+- **Section headers at the end:** Sections are only for the linker (and debuggers). Stripping them off saves space; if they were at the front, removing them would shift every offset after them. At the end, they can be cut without affecting the rest.
+
+## Running the Program (Section 5.4)
+
+A sample executable is needed. Like the book, use the step 4 boot loader, `04/bootload/kzload.elf`. It is linked to run from flash, so it can't really be expanded into RAM. That's why `elf_load_program()` only prints the segment information this time.
+
+Build and write step 5 as before:
+
+```sh
+cd 05/bootload
+make
+make image
+make write   # hold BOOTSEL while plugging in USB
+```
+
+Connect with minicom, run `load`, and send `04/bootload/kzload.elf` (Ctrl-A, S, xmodem). If the step 4 folder has no `kzload.elf`, run `make` in `04/bootload` first. Use `kzload.elf`, not the stripped `kzload`.
+
+```
+kzload (kozos boot loader) started.
+kzload> load
+
+XMODEM receive succeeded.
+kzload> dump
+size: 2900
+7f 45 4c 46 01 01 01 00  00 00 00 00 00 00 00 00
+02 00 28 00 01 00 00 00  01 01 00 10 34 00 00 00
+   :
+00 00 00 00 00 00 00 00  01 00 00 00 00 00 00 00
+1a 1a 1a 1a 1a 1a 1a 1a  1a 1a 1a 1a 1a 1a 1a 1a
+kzload>
+```
+
+- The first 4 bytes are the magic number `7f 45 4c 46`, so an ELF file arrived.
+- The size is rounded up to a multiple of 128 (XMODEM blocks), and the end is padded with `1a` (EOF).
+- **Little endian in the dump:** On the second line, `02 00` is Type = 2, `28 00` is Machine = 40 (ARM), and `01 01 00 10` is the entry point `0x10000101`. The lowest byte comes first. In the book's big-endian dump, the same fields read in order (`00 02`, ...).
+
+Then run `run`:
+
+```
+kzload> run
+001000 10000000 10000000 0001c 0001c 06 1000
+001100 10000100 10000100 00548 00548 05 1000
+002000 20080000 10000648 00004 00018 06 1000
+kzload>
+```
+
+Compare it with the program headers from `readelf -l` above. Each line is Offset, VirtAddr, PhysAddr, FileSiz, MemSiz, Flg, Align, so they should match. Flg is printed as a number: `06` = RW (R = 4, W = 2) and `05` = R E (R = 4, E = 1).
+
+If `run` prints nothing, `elf_check()` rejected the file. For example, sending the book's H8 `kzload.elf` would fail the endianness and machine checks.
+
+## Logic Circuits (Section 5.5)
+
+The second half of the step is background for understanding how a CPU works. It doesn't depend on the board, so this is only a short summary.
+
+### Logic operations (5.5.1)
+
+Operations on two values, 0 and 1:
+
+| A | B | NOT A | A AND B | A OR B | A XOR B |
+|---|---|---|---|---|---|
+| 0 | 0 | 1 | 0 | 0 | 0 |
+| 0 | 1 | 1 | 0 | 1 | 1 |
+| 1 | 0 | 0 | 0 | 1 | 1 |
+| 1 | 1 | 0 | 1 | 1 | 0 |
+
+A table like this is a **truth table**. AND is the **logical product**, OR the **logical sum**, and XOR the **exclusive OR**.
+
+The same operations exist in C as bit operators (`~`, `&`, `|`, `^`), and kzload already uses them on registers, e.g. `uart->fr & UART_FR_RXFE`. The RP2350's atomic register aliases (step 1) are XOR (+0x1000), SET = OR (+0x2000), and CLR = AND NOT (+0x3000).
+
+### 2-bit addition (5.5.2)
+
+Name the bits of A and B as A2 A1 and B2 B1 (high, low), and the 3-bit result C3 C2 C1. Then:
+
+```
+C1 = A1 XOR B1
+C2 = (A1 AND B1) XOR (A2 XOR B2)
+C3 = ((A1 AND B1) AND (A2 XOR B2)) OR (A2 AND B2)
+```
+
+Addition can be built from logic operations alone. This is the basic principle of an electronic computer.
+
+### Logic gates and the adder (5.5.3–5.5.4)
+
+A circuit (made of transistors and so on) that performs one basic logic operation is a **logic gate**: NOT, AND, OR, and XOR gates. Wiring gates as in the formulas above gives an **adder**. A circuit whose output depends only on its current inputs is a **combinational logic circuit**.
+
+### Comparator and multiplexer (5.5.5–5.5.6)
+
+- **Comparator:** outputs 1 only when two values match (for 2 bits: `NOT (A1 XOR B1) AND NOT (A2 XOR B2)`). Step 2's address decoding for chip selects uses comparators.
+- **Multiplexer (data selector):** picks one of several inputs according to a select value (S0, S1 pick one of I0–I3).
+
+### Sequential circuits and memory (5.5.7)
+
+A circuit that feeds its output back into its input, so the output depends on both the current input and the past state, is a **sequential circuit**. The typical example is the **flip-flop** (F/F):
+
+| S | R | Output Q |
+|---|---|---|
+| 0 | 0 | Keeps its value |
+| 0 | 1 | 0 |
+| 1 | 0 | 1 |
+| 1 | 1 | Undefined (not allowed) |
+
+A flip-flop can change its state and keep it, so it stores 1 bit. Adding a chip select (CS) to control writing gives a 1-bit memory. With comparators to select a memory by address and a multiplexer to pick its output, several 1-bit memories become a memory with addresses (the book builds a 4-bit memory with addresses 0–3).
+
+Memory built from flip-flops is **SRAM**: fast but expensive, so it's used where speed matters, such as caches. **DRAM** stores bits in capacitors and is used where capacity matters, such as main memory. The RP2350's 520KB of on-chip RAM is SRAM, and its XIP cache (step 3) is SRAM too.
+
+## Summary
+
+kzload can now parse an ELF file and read its program headers. The next step completes the boot loader: it actually loads a program into memory and runs it.
