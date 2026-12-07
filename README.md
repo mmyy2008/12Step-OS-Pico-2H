@@ -3695,3 +3695,125 @@ test09_2 EXIT.
 ## Summary
 
 Threads now have priorities, and they can sleep, wake up, give up the CPU and change their priority. Priority scheduling suits an embedded OS: the developer tests the whole product and sets the priorities, whereas a general-purpose OS must protect itself from buggy applications that users install, and shares the CPU over time instead (TSS).
+
+# Step 10: Memory Management in the OS
+
+## Overview (10.1–10.2)
+
+An OS manages resources. The three main parts of a computer are the CPU, memory and I/O. Threads share CPU time between tasks, and this step adds a way to share **memory**.
+
+- **Static** memory management fixes every area when the program is linked (for example, in the linker script). **Dynamic** management **allocates** areas while the program runs and **frees** them when they are no longer needed.
+- **Variable-size** management (`malloc()`/`free()`) cuts any size from a **memory pool**. Each area starts with a **memory header** holding its size, and freed areas are kept in a linked list (a **heap**). Allocating has to search that list, so nobody can tell how long it takes, and that is bad for real-time behaviour and for interrupt handling. Repeated allocation also leads to **fragmentation**.
+- **Fixed-size** management keeps a few pools of blocks with fixed sizes, and gives out the smallest block that fits. Some memory is wasted, but allocating and freeing only take or put back the head of a list, so they always take the same short time. KOZOS uses this method.
+
+## Book vs Pico 2 H
+
+The code is the same as the book. Only the linker symbol name is different:
+
+| | Book (H8/3069F) | Pico 2 H (Cortex-M33) |
+|---|---|---|
+| Symbol for the free area | `_freearea` | `freearea` (no `_`, see step 8) |
+| `sizeof(kzmem_block)` | 8 | 8 (pointer 4 + `int` 4), so the usable sizes are 8, 24 and 56 bytes as in the book |
+| Pool start | `0x00ffd1a8` | `0x20001ca8` (in my build) |
+
+`freearea` is placed after `.bss`, so it is not part of the ELF file, and kzload does not clear it. That is fine, because `kzmem_init()` writes every block header.
+
+## Changes
+
+| | Files |
+|---|---|
+| New | [`memory.h`](10/os/memory.h), [`memory.c`](10/os/memory.c): memory management library<br>[`test10_1.c`](10/os/test10_1.c): sample program |
+| Modified | [`ld.scr`](10/os/ld.scr), [`syscall.h`](10/os/syscall.h), [`syscall.c`](10/os/syscall.c), [`kozos.h`](10/os/kozos.h), [`kozos.c`](10/os/kozos.c), [`main.c`](10/os/main.c), [`Makefile`](10/os/Makefile) |
+| Removed | `test09_1.c`, `test09_2.c`, `test09_3.c` (no longer built) |
+
+### Memory pool (10.3.1)
+
+[`ld.scr`](10/os/ld.scr) marks the free RAM after `.bss` as the start of the pool:
+
+```ld
+	.freearea : {
+		. = ALIGN(8);
+		freearea = . ;
+	} > ram
+```
+
+### Memory management library (10.3.2–10.3.6)
+
+[`memory.c`](10/os/memory.c) follows the book:
+
+- `kzmem_block` is the memory header (`next` and `size`). `kzmem_pool` holds a block size, a block count and the free list.
+- `pool[] = { {16, 8}, {32, 8}, {64, 4} }`: 640 bytes in all.
+- `kzmem_init()` cuts each pool into blocks and links them into its free list. It uses a pointer to a pointer (`mpp`) to build the list.
+- `kzmem_alloc(size)` finds the first pool where `size <= block size - sizeof(kzmem_block)`, takes the head of its free list and returns the address just after the header (`mp + 1`).
+- `kzmem_free(mem)` steps back to the header (`(kzmem_block *)mem - 1`), finds the pool with the same block size and puts the block at the head of its free list.
+- If no block is free, or the size is too big for any pool, `kz_sysdown()` stops the system. The pools must then be tuned.
+
+### System calls (10.3.7)
+
+The free lists must not be changed by two threads at once, so memory is allocated and freed through system calls. The OS runs them as one uninterrupted step.
+
+```c
+void *kz_kmalloc(int size);  /* Allocate */
+int kz_kmfree(void *p);      /* Free */
+```
+
+- [`syscall.h`](10/os/syscall.h) adds `KZ_SYSCALL_TYPE_KMALLOC`/`KMFREE` and their parameter structs.
+- [`syscall.c`](10/os/syscall.c) adds the API functions.
+- [`kozos.c`](10/os/kozos.c) adds `thread_kmalloc()`/`thread_kmfree()`, which call `kzmem_alloc()`/`kzmem_free()`, and calls `kzmem_init()` at the start of `kz_start()`.
+
+### Sample program (10.3.8)
+
+[`test10_1.c`](10/os/test10_1.c) allocates two areas for each size from 4 to 56 bytes, fills them with `a` and `b`, prints their addresses and contents, and frees them. [`main.c`](10/os/main.c) starts it with `kz_run(test10_1_main, "test10_1", 1, 0x100, 0, NULL)`. In the [`Makefile`](10/os/Makefile), use `kozos.o syscall.o memory.o test10_1.o`.
+
+## Running the Program (10.4)
+
+Build the OS, then `load` and `run`:
+
+```sh
+cd 10/os
+make
+```
+
+First find where the pool starts:
+
+```sh
+arm-none-eabi-nm kozos.elf | grep freearea
+```
+
+In my build this gives `20001ca8`, and the output is:
+
+```
+kzload> run
+starting from entry point: 20001101
+kozos boot succeed!
+test10_1 started.
+20001cb0 aaa
+20001cc0 bbb
+20001cc0 aaaaaaa
+20001cb0 bbbbbbb
+20001d30 aaaaaaaaaaa
+20001d50 bbbbbbbbbbb
+   :
+20001e30 aaaaaaaaaaaaaaaaaaaaaaaaaaa
+20001e70 bbbbbbbbbbbbbbbbbbbbbbbbbbb
+   :
+20001e70 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+20001e30 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+test10_1 exit.
+test10_1 EXIT.
+```
+
+If your compiler places `freearea` somewhere else, add the same offsets to your address:
+
+| Block | Header | Data (returned address) |
+|---|---|---|
+| 16-byte, 1st / 2nd | `freearea + 0x00` / `+ 0x10` | `+ 0x08` / `+ 0x18` |
+| 32-byte, 1st / 2nd | `freearea + 0x80` / `+ 0xa0` | `+ 0x88` / `+ 0xa8` |
+| 64-byte, 1st / 2nd | `freearea + 0x180` / `+ 0x1c0` | `+ 0x188` / `+ 0x1c8` |
+
+- Sizes 4–8 use the 16-byte pool, 12–24 the 32-byte pool and 28–56 the 64-byte pool. The 8-byte header is part of each block.
+- The two addresses swap each time. A freed block goes to the head of its free list, so the block freed last is used first.
+
+## Summary
+
+The OS now manages memory as well as CPU time, using fixed-size pools that allocate and free in constant time. Many other designs exist, trading speed, memory efficiency and debugging features against each other, but they all build on the same ideas.
