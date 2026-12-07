@@ -1,0 +1,65 @@
+OUTPUT_FORMAT("elf32-littlearm")
+OUTPUT_ARCH(arm)
+ENTRY(start)
+
+MEMORY
+{
+	romall(rx)	: o = 0x10000000, l = 0x400000 /* 4MB (external flash) */
+	vectors(r)	: o = 0x10000000, l = 0x000100 /* top of flash */
+	rom(rx)		: o = 0x10000100, l = 0x3fff00
+
+	ramall(rwx)	: o = 0x20000000, l = 0x082000 /* 520KB (SRAM) */
+	buffer(rwx)	: o = 0x20060000, l = 0x020000 /* 128KB */
+	data(rwx)	: o = 0x20080000, l = 0x001000
+	stack(rw)	: o = 0x20082000, l = 0x000000 /* end of SRAM */
+}
+
+SECTIONS
+{
+	.vectors : {
+		vector.o(.vectors)
+		vector.o(.embedded_block)
+	} > vectors
+
+	.text : {
+		text_start = . ;
+		*(.text)
+		*(.text.*)
+		etext = . ;
+	} > rom
+
+	.rodata : {
+		rodata_start = . ;
+		*(.strings)
+		*(.rodata)
+		*(.rodata.*)
+		. = ALIGN(4);
+		erodata = . ;
+	} > rom
+
+	.buffer : {
+		buffer_start = . ;
+	} > buffer
+
+	.data : {
+		data_start = . ;
+		*(.data)
+		*(.data.*)
+		edata = . ;
+	} > data AT> rom
+
+	.bss : {
+		bss_start = . ;
+		*(.bss)
+		*(.bss.*)
+		*(COMMON)
+		ebss = . ;
+	} > data AT> rom
+
+	. = ALIGN(4);
+	end = . ;
+
+	.stack : {
+		_stack = . ;
+	} > stack
+}
