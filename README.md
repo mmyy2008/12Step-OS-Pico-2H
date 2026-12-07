@@ -3566,3 +3566,132 @@ system error!
 ## Summary
 
 The OS now has threads: a task is written as its own program and runs on the OS. Context switching happens only in the interrupt entry (`intr.S`) and in `dispatch()`, and the rest of the OS is plain C. From now on only the OS changes; the bootloader is finished.
+
+# Step 9: Priority Scheduling
+
+## Priority-based Scheduling (9.1)
+
+- **Sleep and wakeup**: a thread is **ready** while it is in the ready queue and **sleeping** (waiting) while it is not. Taking it out of the queue puts it to sleep; putting it back **wakes it up**.
+- **Priority**: with one round-robin queue, a thread that has just become ready may wait behind every other thread. Embedded systems often need some work to start within a fixed time (**real-time**), so each thread gets a **priority**, and a ready thread with a higher priority always runs first.
+- **Preemption**: KOZOS is **preemptive**. An interrupt can switch to a higher-priority thread at any point. In a **non-preemptive** OS, threads switch only when a thread gives up the CPU itself.
+- **Idle thread**: a thread at the lowest priority that only puts the CPU to sleep. The ready queue is then never empty, and the CPU saves power when there is nothing to do.
+
+As in the book, a smaller priority value means a higher priority. The values go from 0 to 15.
+
+## Book vs Pico 2 H
+
+From this step on, only the OS changes. Keep using the step 8 bootloader.
+
+| | Book (H8/3069F) | Pico 2 H (Cortex-M33) |
+|---|---|---|
+| Priority 0 thread runs with interrupts disabled | sets the I bit of the CCR on the initial stack | **not ported** (see below) |
+| Faulting thread for the test | `trapa #1` (pretends to be an illegal access) | `udf #0`, an undefined instruction, which causes a real fault |
+| Idle thread | `sleep` | `wfi` |
+
+- **Priority 0 and interrupts**: on the H8 the CCR is stacked with the PC, so `thread_run()` can start a thread with interrupts masked. On Cortex-M, PRIMASK is not part of the exception frame. Also, `svc` with PRIMASK set causes a HardFault, and the priority 0 initial thread does call `kz_run()`. The book does not use this feature, so all threads here start with interrupts enabled.
+- **`udf #0`**: the UsageFault is not enabled, so it escalates to a HardFault (vector 3). That vector goes to `intr_softerr`, so the thread is stopped through `SOFTVEC_TYPE_SOFTERR`, exactly as the book intends.
+
+## Changes
+
+| | Files |
+|---|---|
+| New | [`test09_1.c`](09/os/test09_1.c), [`test09_2.c`](09/os/test09_2.c), [`test09_3.c`](09/os/test09_3.c): sample threads |
+| Modified | [`kozos.h`](09/os/kozos.h), [`kozos.c`](09/os/kozos.c), [`syscall.h`](09/os/syscall.h), [`syscall.c`](09/os/syscall.c), [`main.c`](09/os/main.c), [`Makefile`](09/os/Makefile) |
+| Removed | `test08_1.c` (no longer built) |
+
+### New system calls (9.2.1)
+
+`kz_run()` and `kz_start()` take a `priority` argument after `name`.
+
+| System call | Meaning |
+|---|---|
+| `int kz_wait(void)` | Move to the back of the ready queue and let other threads run |
+| `int kz_sleep(void)` | Leave the ready queue (sleep) |
+| `int kz_wakeup(kz_thread_id_t id)` | Put a sleeping thread back in the ready queue |
+| `kz_thread_id_t kz_getid(void)` | Get your own thread ID |
+| `int kz_chpri(int priority)` | Change your priority (returns the old one) |
+
+### kozos.c (9.2.2–9.2.8)
+
+- **TCB**: adds `priority` and `flags`. `KZ_THREAD_FLAG_READY` (bit 0) is set while the thread is in a ready queue (`flags |= ...` sets the bit, `flags &= ~...` clears it).
+- **Ready queues**: `readyque[PRIORITY_NUM]`, one queue per priority. `getcurrent()` and `putcurrent()` use the queue of `current->priority`, update the READY flag, and do nothing if the thread is already out of (or already in) the queue.
+- **System calls**: `thread_wait()` only calls `putcurrent()`. `thread_sleep()` does nothing, so the thread stays out of the queue. `thread_wakeup()` puts the given thread back. `thread_getid()` returns the TCB address. `thread_chpri()` changes the priority and requeues the thread.
+- **`schedule()`** searches the queues from priority 0 and runs the head of the first queue that is not empty.
+
+The only Cortex-M-specific code is still the frame built by `thread_run()` (see step 8). The H8 CCR trick is not needed.
+
+### Sample program (9.2.10–9.2.11)
+
+[`main.c`](09/os/main.c) starts the initial thread `idle` at priority 0. It starts `test09_1` (priority 1), `test09_2` (2) and `test09_3` (3), then lowers itself to 15 and becomes the idle thread:
+
+```c
+  kz_chpri(15); /* Lowest priority: become the idle thread */
+  INTR_ENABLE; /* Enable interrupts */
+  while (1) {
+    __asm__ volatile ("wfi"); /* Sleep until an interrupt */
+  }
+```
+
+In [`test09_1.c`](09/os/test09_1.c) the fault is caused by an undefined instruction:
+
+```c
+  puts("test09_1 trap in.\n");
+  __asm__ volatile ("udf #0"); /* Undefined instruction: causes a fault */
+  puts("test09_1 trap out.\n");
+```
+
+In the [`Makefile`](09/os/Makefile), replace `test08_1.o` with `test09_1.o test09_2.o test09_3.o`.
+
+## Running the Program (9.3)
+
+There is no need to write the bootloader again. Build only the OS, then `load` it and `run`:
+
+```sh
+cd 09/os
+make
+```
+
+```
+kzload> run
+starting from entry point: 20001101
+kozos boot succeed!
+test09_1 started.
+test09_1 sleep in.
+test09_2 started.
+test09_2 sleep in.
+test09_3 started.
+test09_3 wakeup in (test09_1).
+test09_1 sleep out.
+test09_1 chpri in.
+test09_3 wakeup out.
+test09_3 wakeup in (test09_2).
+test09_2 sleep out.
+test09_2 chpri in.
+test09_1 chpri out.
+test09_1 wait in.
+test09_3 wakeup out.
+test09_3 wait in.
+test09_2 chpri out.
+test09_2 wait in.
+test09_1 wait out.
+test09_1 trap in.
+test09_1 DOWN.
+test09_1 EXIT.
+test09_3 wait out.
+test09_3 exit in.
+test09_3 EXIT.
+test09_2 wait out.
+test09_2 exit.
+test09_2 EXIT.
+```
+
+- **Sleep (9.3.1)**: each thread runs in priority order until it sleeps.
+- **Priority change (9.3.2)**: `kz_wakeup()` makes `test09_1` ready. It has a higher priority than `test09_3`, so it runs at once. After `kz_chpri(3)` it has the same priority as `test09_3` and goes to the back of that queue.
+- **Round robin (9.3.3)**: once all three have priority 3, `kz_wait()` passes the CPU around in queue order: `test09_1` → `test09_3` → `test09_2`.
+- **Faulting thread (9.3.4)**: after `udf #0` only `test09_1` is stopped (`DOWN.`, `EXIT.`), and the other threads keep running.
+- **Thread exit (9.3.5–9.3.6)**: `test09_3` ends with `kz_exit()`, and `test09_2` ends by returning from its main function (`thread_end()` → `kz_exit()`).
+- Unlike step 8 there is no `system error!` at the end: the idle thread is always ready, and it waits in `wfi`.
+
+## Summary
+
+Threads now have priorities, and they can sleep, wake up, give up the CPU and change their priority. Priority scheduling suits an embedded OS: the developer tests the whole product and sets the priorities, whereas a general-purpose OS must protect itself from buggy applications that users install, and shares the CPU over time instead (TSS).
