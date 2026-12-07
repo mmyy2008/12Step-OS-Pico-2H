@@ -574,11 +574,11 @@ clean :
 
 ## How to Run
 
-`````sh
+```sh
 cd 01/bootload
 make
 make image
-`````
+```
 
 `make` builds `kzload` and `kzload.elf`; `make image` builds `kzload.uf2`.
 
