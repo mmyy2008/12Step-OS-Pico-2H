@@ -3403,7 +3403,7 @@ Interrupts now work: kzload's vector table sends exceptions and the UART IRQ to 
 
 # Step 8: Implementing Threads
 
-## Overview (8.1)
+## Overview (Section 8.1)
 
 A single main loop that polls for work gets messy as soon as one task takes a long time. While it runs, everything else stops, unless each task saves its own state and returns to the loop every so often. An OS solves this in one place:
 
@@ -3430,7 +3430,7 @@ Each thread needs its own stack. Its context is just the stack pointer, because 
 
 | | Files |
 |---|---|
-| Bootloader (final version) | [`ld.scr`](08/bootload/ld.scr), [`startup.s`](08/bootload/startup.s), [`vector.c`](08/bootload/vector.c), [`intr.S`](08/bootload/intr.S) |
+| Boot loader (final version) | [`ld.scr`](08/bootload/ld.scr), [`startup.s`](08/bootload/startup.s), [`vector.c`](08/bootload/vector.c), [`intr.S`](08/bootload/intr.S) |
 | OS: new | [`kozos.h`](08/os/kozos.h), [`kozos.c`](08/os/kozos.c): threads<br>[`syscall.h`](08/os/syscall.h), [`syscall.c`](08/os/syscall.c): system call API<br>[`test08_1.c`](08/os/test08_1.c): test program |
 | OS: modified | [`ld.scr`](08/os/ld.scr), [`startup.s`](08/os/startup.s), [`defines.h`](08/os/defines.h), [`main.c`](08/os/main.c), [`Makefile`](08/os/Makefile) |
 
@@ -3444,7 +3444,7 @@ There are three kinds of stack: the **boot stack** (start-up), the **interrupt s
 	intrstack(rw)	: o = 0x20082000, l = 0x000000 /* end of SRAM */
 ```
 
-- The bootloader defines `bootstack` and `intrstack`, and the OS also defines `userstack`. Thread stacks are taken upward from `userstack`, so there is room for 16KB, up to kzload's data at `0x20080000`.
+- The boot loader defines `bootstack` and `intrstack`, and the OS also defines `userstack`. Thread stacks are taken upward from `userstack`, so there is room for 16KB, up to kzload's data at `0x20080000`.
 - In `ld.scr` the symbol is `userstack` with no underscore. The H8 compiler adds `_` to C names; ARM gcc does not.
 
 [`intr.S`](08/bootload/intr.S) now saves the registers on the thread's stack and then switches to the interrupt stack:
@@ -3528,9 +3528,9 @@ void kz_syscall(kz_syscall_type_t type, kz_syscall_param_t *param)
 
 A stack size of 0x100 is enough: the deepest path of the `command` thread uses about 90 bytes, plus 72 bytes for an interrupt frame.
 
-## Running the Program (8.3)
+## Running the Program (Section 8.3)
 
-This is the last time the bootloader changes, so write kzload once more:
+This is the last time the boot loader changes, so write kzload once more:
 
 ```sh
 cd 08/bootload
@@ -3565,11 +3565,11 @@ system error!
 
 ## Summary
 
-The OS now has threads: a task is written as its own program and runs on the OS. Context switching happens only in the interrupt entry (`intr.S`) and in `dispatch()`, and the rest of the OS is plain C. From now on only the OS changes; the bootloader is finished.
+The OS now has threads: a task is written as its own program and runs on the OS. Context switching happens only in the interrupt entry (`intr.S`) and in `dispatch()`, and the rest of the OS is plain C. From now on only the OS changes; the boot loader is finished.
 
 # Step 9: Priority Scheduling
 
-## Priority-based Scheduling (9.1)
+## Priority-based Scheduling (Section 9.1)
 
 - **Sleep and wakeup**: a thread is **ready** while it is in the ready queue and **sleeping** (waiting) while it is not. Taking it out of the queue puts it to sleep; putting it back **wakes it up**.
 - **Priority**: with one round-robin queue, a thread that has just become ready may wait behind every other thread. Embedded systems often need some work to start within a fixed time (**real-time**), so each thread gets a **priority**, and a ready thread with a higher priority always runs first.
@@ -3580,7 +3580,7 @@ As in the book, a smaller priority value means a higher priority. The values go 
 
 ## Book vs Pico 2 H
 
-From this step on, only the OS changes. Keep using the step 8 bootloader.
+From this step on, only the OS changes. Keep using the step 8 boot loader.
 
 | | Book (H8/3069F) | Pico 2 H (Cortex-M33) |
 |---|---|---|
@@ -3642,9 +3642,9 @@ In [`test09_1.c`](09/os/test09_1.c) the fault is caused by an undefined instruct
 
 In the [`Makefile`](09/os/Makefile), replace `test08_1.o` with `test09_1.o test09_2.o test09_3.o`.
 
-## Running the Program (9.3)
+## Running the Program (Section 9.3)
 
-There is no need to write the bootloader again. Build only the OS, then `load` it and `run`:
+There is no need to write the boot loader again. Build only the OS, then `load` it and `run`:
 
 ```sh
 cd 09/os
@@ -3698,7 +3698,7 @@ Threads now have priorities, and they can sleep, wake up, give up the CPU and ch
 
 # Step 10: Memory Management in the OS
 
-## Overview (10.1–10.2)
+## Overview (Sections 10.1–10.2)
 
 An OS manages resources. The three main parts of a computer are the CPU, memory and I/O. Threads share CPU time between tasks, and this step adds a way to share **memory**.
 
@@ -3765,7 +3765,7 @@ int kz_kmfree(void *p);      /* Free */
 
 [`test10_1.c`](10/os/test10_1.c) allocates two areas for each size from 4 to 56 bytes, fills them with `a` and `b`, prints their addresses and contents, and frees them. [`main.c`](10/os/main.c) starts it with `kz_run(test10_1_main, "test10_1", 1, 0x100, 0, NULL)`. In the [`Makefile`](10/os/Makefile), use `kozos.o syscall.o memory.o test10_1.o`.
 
-## Running the Program (10.4)
+## Running the Program (Section 10.4)
 
 Build the OS, then `load` and `run`:
 
@@ -3820,7 +3820,7 @@ The OS now manages memory as well as CPU time, using fixed-size pools that alloc
 
 # Step 11: Inter-task Communication
 
-## Overview (11.1–11.2)
+## Overview (Sections 11.1–11.2)
 
 - **System tasks**: an embedded OS keeps the kernel small. Services such as a file system or a device driver run as ordinary threads (**system tasks**), and **user tasks** ask them for work through **inter-task communication**.
 - **Reentrancy**: KOZOS is preemptive, so a thread can be switched out in the middle of a function, and another thread may then run the same function. If the function uses a `static` buffer or drives a device (for example `serial_send_byte()`), the first thread finds its data changed. This is a timing-dependent bug and is hard to find.
@@ -3891,7 +3891,7 @@ This shows both cases:
 
 In [`main.c`](11/os/main.c), start `test11_1` with priority 1 and `test11_2` with priority 2. In the [`Makefile`](11/os/Makefile), use `kozos.o syscall.o memory.o test11_1.o test11_2.o`.
 
-## Running the Program (11.4)
+## Running the Program (Section 11.4)
 
 ```sh
 cd 11/os
@@ -3939,7 +3939,7 @@ Threads can now exchange messages and synchronize with each other. With inter-ta
 
 # Step 12: External Interrupts
 
-## Interrupts and Threads (12.1)
+## Interrupts and Threads (Section 12.1)
 
 - **Keep interrupt handlers short.** In step 7 the command was handled inside the serial interrupt handler. Heavy work there blocks every other interrupt. A better design: the receive handler only takes the character and passes it to a thread, and the thread handles the command.
 - **Send interrupt.** `serial_send_byte()` busy-waits until the UART can take the next character. Instead, a thread can put a string into a send buffer and send only the first character. Each time a character has been sent, a send interrupt comes and the handler sends the next one. Meanwhile other threads run, or the idle thread sleeps.
@@ -3997,7 +3997,7 @@ Memory is allocated by the sender and freed by the receiver: lines from `kx_kmal
 
 [`main.c`](12/os/main.c) starts `consdrv` (priority 1, stack 0x200) and `command` (priority 8, stack 0x200). In the [`Makefile`](12/os/Makefile), use `kozos.o syscall.o memory.o consdrv.o command.o`.
 
-## Running the Program (12.3)
+## Running the Program (Section 12.3)
 
 ```sh
 cd 12/os
