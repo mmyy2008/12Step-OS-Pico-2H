@@ -1,0 +1,65 @@
+OUTPUT_FORMAT("elf32-littlearm")
+OUTPUT_ARCH(arm)
+ENTRY(start)
+
+MEMORY
+{
+	ramall(rwx)	: o = 0x20000000, l = 0x082000 /* 520KB (SRAM) */
+	softvec(rw)	: o = 0x20000000, l = 0x000040 /* top of SRAM */
+	ram(rwx)	: o = 0x20001100, l = 0x05ef00 /* up to the kzload buffer */
+	userstack(rw)	: o = 0x2007c000, l = 0x000000 /* thread stacks (up to 0x20080000) */
+	bootstack(rw)	: o = 0x20082000, l = 0x000000 /* end of SRAM */
+	intrstack(rw)	: o = 0x20082000, l = 0x000000 /* end of SRAM */
+}
+
+SECTIONS
+{
+	.softvec : {
+		softvec = . ;
+	} > softvec
+
+	.text : {
+		text_start = . ;
+		*(.text)
+		*(.text.*)
+		etext = . ;
+	} > ram
+
+	.rodata : {
+		rodata_start = . ;
+		*(.strings)
+		*(.rodata)
+		*(.rodata.*)
+		erodata = . ;
+	} > ram
+
+	.data : {
+		data_start = . ;
+		*(.data)
+		*(.data.*)
+		edata = . ;
+	} > ram
+
+	.bss : {
+		bss_start = . ;
+		*(.bss)
+		*(.bss.*)
+		*(COMMON)
+		ebss = . ;
+	} > ram
+
+	. = ALIGN(4);
+	end = . ;
+
+	.userstack : {
+		userstack = . ;
+	} > userstack
+
+	.bootstack : {
+		_bootstack = . ;
+	} > bootstack
+
+	.intrstack : {
+		_intrstack = . ;
+	} > intrstack
+}
