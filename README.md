@@ -3,10 +3,17 @@ Porting the sample OS from "12ステップで作る組み込みOS自作入門" (
 
 # Build Tools (macOS)
 ```sh
-brew install --cask gcc-arm-embedded   # Official Arm GNU Toolchain (arm-none-eabi-gcc)
-brew install picotool                  # ELF-to-UF2 conversion and flashing
-brew install minicom lrzsz             # Serial terminal and XMODEM transfer (replacing kermit used in the book)
+brew install --cask gcc-arm-embedded   
+brew install picotool                  
+brew install minicom lrzsz      
 ```
+
+| Package | Purpose |
+|---|---|
+| `gcc-arm-embedded` | Official Arm GNU Toolchain (`arm-none-eabi-gcc`) |
+| `picotool` | ELF-to-UF2 conversion and flashing |
+| `minicom`, `lrzsz` | Serial terminal and XMODEM transfer (replacing kermit used in the book) |
+
 # Pico 2 H Memory Map
 
 <img width="1100" height="966" alt="image" src="https://github.com/user-attachments/assets/ebc22d76-58dc-4aca-a645-06adf9b9d033" />
@@ -567,11 +574,13 @@ clean :
 
 ## How to Run
 
-```sh
+`````sh
 cd 01/bootload
-make            # builds kzload and kzload.elf
-make image      # builds kzload.uf2
-```
+make
+make image
+`````
+
+`make` builds `kzload` and `kzload.elf`; `make image` builds `kzload.uf2`.
 
 1. Hold the BOOTSEL button while plugging in USB. A drive named `RP2350` appears.
 2. Drag `kzload.uf2` onto it, or run `make write`.
@@ -590,6 +599,7 @@ minicom -D /dev/cu.usbserial-XXXX -b 115200
 ```
 
 > On macOS, use the `/dev/cu.*` device rather than `/dev/tty.*`. The `tty.*` device waits for the DCD (carrier detect) signal and may not open.
+
 # Step 2: Serial Communication
 
 ## Accessing Controller Registers Through a Struct (List 2.1)
@@ -2433,7 +2443,7 @@ What the three segments show:
 |---|---|---|
 | Segments | 3 | 3 |
 | First segment | `.vectors` at `0x0` | `.vectors` (+ IMAGE_DEF block) at `0x10000000` |
-| Data segment VA / PA | `0xffffc20` / `0x7ec` | `0x20080000` / `0x10000648` |
+| Data segment VA / PA | `0xfffc20` / `0x7ec` | `0x20080000` / `0x10000648` |
 | Align | `0x1` | `0x1000` (the linker's default page size for Arm) |
 | Meaning of R/W/E | None (no memory protection) | None for now: the Cortex-M33 has an MPU, but kzload doesn't use it |
 
@@ -2445,8 +2455,10 @@ This step adds ELF parsing. For now it only parses and prints the program header
 
 | | Files |
 |---|---|
-| Added | `elf.h`, `elf.c` (ELF parsing) |
-| Changed | `main.c` (adds the `run` command), `Makefile` |
+| Added | [`elf.h`](05/bootload/elf.h), [`elf.c`](05/bootload/elf.c): ELF parsing |
+| Changed | [`main.c`](05/bootload/main.c): adds the `run` command<br>[`Makefile`](05/bootload/Makefile): add `elf.o` |
+
+The other files in [`05/bootload`](05/bootload) are the same as step 4.
 
 ### The ELF parser (5.3.1)
 
@@ -2621,8 +2633,10 @@ Build and write step 5 as before:
 cd 05/bootload
 make
 make image
-make write   # hold BOOTSEL while plugging in USB
+make write   
 ```
+
+Hold BOOTSEL while plugging in USB before `make write`.
 
 Connect with minicom, run `load`, and send `04/bootload/kzload.elf` (Ctrl-A, S, xmodem). If the step 4 folder has no `kzload.elf`, run `make` in `04/bootload` first. Use `kzload.elf`, not the stripped `kzload`.
 
@@ -2656,6 +2670,8 @@ kzload>
 ```
 
 Compare it with the program headers from `readelf -l` above. Each line is Offset, VirtAddr, PhysAddr, FileSiz, MemSiz, Flg, Align, so they should match. Flg is printed as a number: `06` = RW (R = 4, W = 2) and `05` = R E (R = 4, E = 1).
+
+The values above come from one build; yours will match your own `readelf -l` output.
 
 If `run` prints nothing, `elf_check()` rejected the file. For example, sending the book's H8 `kzload.elf` would fail the endianness and machine checks.
 
