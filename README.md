@@ -2733,3 +2733,422 @@ Memory built from flip-flops is **SRAM**: fast but expensive, so it's used where
 ## Summary
 
 kzload can now parse an ELF file and read its program headers. The next step completes the boot loader: it actually loads a program into memory and runs it.
+
+# Step 6: Hello World, Again
+
+## Loading a Program (Section 6.1)
+
+The step 1 "Hello World" was written to flash and ran from flash. An OS could be developed that way, but every change would mean rewriting flash. From this step on, the work is split in two:
+
+- **Boot loader (kzload):** stays in flash and starts the other program
+- **The program it starts:** a new "Hello World" that runs in **RAM**, later extended into the OS
+
+### The entry point (6.1.1)
+
+After expanding the segments into RAM, the boot loader has to know where to start executing. This start address is called the **start address** or **entry point**. Many object file formats record it; formats that don't usually start at the beginning of the text area. ELF keeps it in the ELF header (*Entry point address*), so the loader should jump there.
+
+Starting from the entry point just means jumping to its address. This is often called "handing over control" or "passing the CPU".
+
+### Returning the entry point (6.1.2)
+
+In step 5, `elf_load()` only checked the header and printed the program headers. It now needs two changes:
+
+- `elf_load_program()` copies each segment into memory instead of printing it.
+- `elf_load()` returns the entry point from the ELF header.
+
+## Creating "Hello World" (Section 6.2)
+
+The boot loader gets entry point support, and a new program is needed for it to start. Most of it reuses existing code; the linker script changes so that the program runs in RAM. Because the boot loader puts it in RAM from the start, the "VA ≠ PA" handling from step 3 isn't needed.
+
+| | Boot loader (`06/bootload`) | "Hello World" (`06/os`) |
+|---|---|---|
+| Added | None | [`main.c`](06/os/main.c): `main()` that prints "Hello World"<br>[`ld.scr`](06/os/ld.scr): linker script for RAM<br>[`Makefile`](06/os/Makefile)<br>Copied unchanged from the boot loader: [`defines.h`](06/os/defines.h), [`lib.h`](06/os/lib.h), [`lib.c`](06/os/lib.c), [`serial.h`](06/os/serial.h), [`serial.c`](06/os/serial.c), [`rp2350.h`](06/os/rp2350.h), [`startup.s`](06/os/startup.s) |
+| Changed | [`elf.h`](06/bootload/elf.h), [`elf.c`](06/bootload/elf.c): copy to memory, return the entry point<br>[`main.c`](06/bootload/main.c): start from the entry point | None |
+
+The other files in [`06/bootload`](06/bootload) are the same as step 5. Compared to the book, the OS side also needs `rp2350.h`, because `serial.c` takes the UART base addresses from it.
+
+### Expanding segments into RAM (6.2.1)
+
+`elf_load_program()` now copies each segment instead of printing it:
+
+```c
+/* Load segment by segment */
+static int elf_load_program(struct elf_header *header)
+{
+  int i;
+  struct elf_program_header *phdr;
+
+  for (i = 0; i < header->program_header_num; i++) {
+    /* Get the program header */
+    phdr = (struct elf_program_header *)
+      ((char *)header + header->program_header_offset +
+       header->program_header_size * i);
+
+    if (phdr->type != 1) /* Loadable segment (PT_LOAD)? */
+      continue;
+
+    /* Copy the segment to its PA, then clear the rest (BSS) */
+    memcpy((char *)phdr->physical_addr, (char *)header + phdr->offset,
+           phdr->file_size);
+    memset((char *)phdr->physical_addr + phdr->file_size, 0,
+           phdr->memory_size - phdr->file_size);
+  }
+
+  return 0;
+}
+```
+
+- **Copy to the PA:** The destination is `physical_addr` (PA), not `virtual_addr` (VA). For this "Hello World", VA = PA, so either would work, but the VA is a logical address; the place to load to is the PA.
+- **Clear the BSS:** When `file_size` is smaller than `memory_size`, the rest is cleared to zero with `memset()`. This prepares the BSS area: `.data` and `.bss` have the same attributes and may share one segment, and `.bss` has no bytes in the file.
+
+### Can segments be expanded directly? (6.2.2)
+
+kzload works in two stages: `load` downloads the whole file into the buffer, and `run` copies it to its real place. Half of RAM has to be set aside for the buffer. On the H8, with 16KB of RAM, a download can only be about 8KB.
+
+Expanding segments directly while the file arrives would remove the buffer. ELF allows this (its program headers are near the start of the file), but it's more complex, so the book doesn't do it. Formats like Motorola S-record, which carry the destination address on every line, suit this approach well.
+
+On the Pico 2 H, the buffer is 128KB out of 520KB of SRAM, so it's much less of a limit.
+
+### Getting the entry point (6.2.3)
+
+`elf_load()` now returns the entry point. Its return type changes from `int` to `char *`, so errors return `NULL` instead of `-1`:
+
+```c
+/* Load an ELF file and return its entry point (NULL on error) */
+char *elf_load(char *buf)
+{
+  struct elf_header *header = (struct elf_header *)buf;
+
+  if (elf_check(header) < 0) /* Check the ELF header */
+    return NULL;
+
+  if (elf_load_program(header) < 0) /* Load segment by segment */
+    return NULL;
+
+  return (char *)header->entry_point;
+}
+```
+
+`elf.h` changes to match:
+
+```c
+#ifndef _ELF_H_INCLUDED_
+#define _ELF_H_INCLUDED_
+
+char *elf_load(char *buf);
+
+#endif
+```
+
+### Starting from the entry point (6.2.4)
+
+The `run` command now takes the return value of `elf_load()` as the entry point, puts it in a function pointer, and calls it. The call jumps to the entry point, and the loaded program takes over. It probably never returns.
+
+```c
+int main(void)
+{
+  static char buf[16];
+  static long size = -1;
+  static unsigned char *loadbuf = NULL;
+  char *entry_point;
+  void (*f)(void);
+  extern int buffer_start; /* Buffer defined in the linker script */
+   :
+    } else if (!strcmp(buf, "run")) { /* Run an ELF file */
+      entry_point = elf_load(loadbuf); /* Load (expand) it into memory */
+      if (!entry_point) {
+        puts("run error!\n");
+      } else {
+        puts("starting from entry point: ");
+        putxval((unsigned long)entry_point, 0);
+        puts("\n");
+        /* Added for Pico 2 H: make sure the copied code is visible to instruction fetch */
+        __asm__ volatile ("dsb\n\tisb" ::: "memory");
+        f = (void (*)(void))entry_point;
+        f(); /* Hand control to the loaded program */
+        /* Never returns here */
+      }
+    } else {
+      puts("unknown.\n");
+    }
+   :
+```
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| Entry point printed | `ffc020` | `20000101` (bit 0 is the Thumb bit) |
+| Call through `f()` | `jsr` | `blx`: bit 0 = 1 keeps the CPU in Thumb state |
+| Before the call | — | `dsb` / `isb` (see below) |
+
+- **The Thumb bit is required:** The linker sets bit 0 of the entry point, because `start` is a Thumb function (`.thumb_func`). Calling an address with bit 0 = 0 would try to switch to Arm state, which the Cortex-M33 doesn't have, and cause a fault.
+- **`dsb` / `isb` (Pico addition):** The code was just written to SRAM as data. The Arm architecture asks for a data synchronization barrier (`dsb`, wait until the writes finish) and an instruction synchronization barrier (`isb`, refetch instructions) before running newly written code. The RP2350's SRAM has no cache, so it would probably work without them, but they make the handover correct by the rules.
+
+### The Hello World program (6.2.5)
+
+The libraries and serial driver written for the boot loader can be reused:
+
+| File | Reused as is? |
+|---|---|
+| `defines.h`, `lib.h`, `lib.c`, `serial.h`, `serial.c`, `startup.s` | Yes |
+| `rp2350.h` | Yes (Pico addition) |
+| `main.c`, `ld.scr`, `Makefile` | No: new versions for "Hello World" |
+
+`board.c`, `vector.c`, `xmodem.c`, and `elf.c` aren't needed. The clocks, resets, GPIO, and UART are already set up by kzload, and the program is started by a function call, not by a reset, so it needs no vector table or IMAGE_DEF block.
+
+### Folder layout (6.2.6)
+
+From now on, the program the boot loader starts lives in an `os` folder next to `bootload`:
+
+```
+12Step-OS-Pico-2H/
+├── 01/bootload/   ... step 1
+├── 02/bootload/
+│      :
+├── 06/
+│   ├── bootload/  ... step 6 boot loader
+│   └── os/        ... step 6 "Hello World" (grows into the OS)
+└── 07/
+    ├── bootload/
+    └── os/
+```
+
+The folder is named `os` because this "Hello World" will be extended into the embedded OS. The book also keeps `h8write` in a `tools` folder; on the Pico 2 H, picotool (installed with Homebrew) takes its place, so there's no `tools` folder.
+
+### The new main.c (6.2.7)
+
+```c
+#include "defines.h"
+#include "serial.h"
+#include "lib.h"
+
+int main(void)
+{
+  static char buf[32];
+
+  puts("Hello World!\n");
+
+  while (1) {
+    puts("> ");
+    gets(buf); /* Read one line from the console */
+
+    if (!strncmp(buf, "echo", 4)) { /* echo command */
+      puts(buf + 4);
+      puts("\n");
+    } else if (!strcmp(buf, "exit")) { /* exit command */
+      break;
+    } else {
+      puts("unknown.\n");
+    }
+  }
+
+  return 0;
+}
+```
+
+This `main.c` is much simpler than the boot loader's. The boot loader's `init()` did three things, and none of them are needed here:
+
+| `init()` in the boot loader | Why "Hello World" doesn't need it |
+|---|---|
+| Copy the data area | It runs in RAM from the start (VA = PA) |
+| Clear the BSS area | The boot loader's `memset()` in `elf_load_program()` already did it |
+| `board_init()` + `serial_init()` | The boot loader already set up the clocks, pins, and UART |
+
+`main()` prints "Hello World!", then reads commands like the step 4 boot loader. Only `echo` (print the rest of the line) and `exit` are implemented.
+
+### The linker script (6.2.8)
+
+The linker script is based on the boot loader's, changed to place everything in RAM:
+
+```ld
+OUTPUT_FORMAT("elf32-littlearm")
+OUTPUT_ARCH(arm)
+ENTRY(start)
+
+MEMORY
+{
+	ramall(rwx)	: o = 0x20000000, l = 0x082000 /* 520KB (SRAM) */
+	ram(rwx)	: o = 0x20000100, l = 0x05ff00 /* up to the kzload buffer */
+	stack(rw)	: o = 0x20082000, l = 0x000000 /* end of SRAM */
+}
+
+SECTIONS
+{
+	.text : {
+		text_start = . ;
+		*(.text)
+		*(.text.*)
+		etext = . ;
+	} > ram
+
+	.rodata : {
+		rodata_start = . ;
+		*(.strings)
+		*(.rodata)
+		*(.rodata.*)
+		erodata = . ;
+	} > ram
+
+	.data : {
+		data_start = . ;
+		*(.data)
+		*(.data.*)
+		edata = . ;
+	} > ram
+
+	.bss : {
+		bss_start = . ;
+		*(.bss)
+		*(.bss.*)
+		*(COMMON)
+		ebss = . ;
+	} > ram
+
+	. = ALIGN(4);
+	end = . ;
+
+	.stack : {
+		_stack = . ;
+	} > stack
+}
+```
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| `OUTPUT_FORMAT` | Enabled: `"elf32-h8300"` (was commented out for the boot loader) | `"elf32-littlearm"` (already enabled) |
+| ROM regions | Removed | Removed |
+| `ram` | `0xffc020`– | `0x20000100`–`0x2005ffff` |
+| `stack` | `0xffff00` | `0x20082000` (end of SRAM) |
+| `.vectors`, `.buffer` | Removed | Removed |
+| `.text`, `.rodata`, `.data`, `.bss` | `> ram` (no `AT> rom`) | `> ram` (no `AT> rom`) |
+
+- **256 bytes left at the start:** Like the book, `ram` starts 256 bytes (`0x100`) after the start of SRAM. The ELF header and program header table are loaded into memory as part of the first segment, so space is left for them in front of `.text`.
+- **Up to the kzload buffer:** `ram` ends at `0x2005ffff`. The program must not overlap the download buffer (`0x20060000`–) while `elf_load()` copies from it, or kzload's own data and stack, which are in use during the copy.
+- **Reusing kzload's stack:** The stack starts at `0x20082000`, the same place as kzload's. kzload never gets control back, so its stack can be reused.
+- **No `AT> rom`:** VA ≠ PA isn't needed: the boot loader puts the program in RAM at its PA, so VA = PA.
+
+SRAM while "Hello World" runs:
+
+| Address | Use |
+|---|---|
+| `0x20000000`–`0x200000ff` | ELF header and program headers (loaded with the first segment) |
+| `0x20000100`–`0x2005ffff` | "Hello World": `.text`, `.rodata`, `.data`, `.bss` |
+| `0x20060000`–`0x2007ffff` | kzload's download buffer (still holds the ELF file) |
+| `0x20080000`–`0x20081fff` | kzload's data and stack, then the "Hello World" stack (grows down from `0x20082000`) |
+
+### The entry point setting (6.2.9)
+
+Where does the program's entry point come from? `ENTRY(start)` near the top of the linker script makes the linker write the address of `start` (in `startup.s`) into the ELF header. kzload's `f()` call then starts there.
+
+The boot loader's linker script has the same line, but it doesn't matter there: on the H8, the boot loader starts from the reset vector. On the Pico 2 H, too, the boot ROM starts kzload from the vector table, not from the ELF entry point (picotool converts the ELF to UF2, and the entry point isn't used).
+
+### Makefile (6.2.10)
+
+The OS `Makefile` is based on the boot loader's:
+
+| | Boot loader | "Hello World" |
+|---|---|---|
+| `OBJS` | `vector.o startup.o main.o board.o lib.o serial.o xmodem.o elf.o` | `startup.o main.o lib.o serial.o` |
+| `TARGET` | `kzload` | `kozos` |
+| `CFLAGS` | `-DKZLOAD` | `-DKOZOS` |
+| `make image` / `make write` | UF2 conversion / picotool | Removed (sent over XMODEM instead) |
+
+The book removes the S-record conversion and h8write; this port removes the UF2 conversion and picotool for the same reason. `-DKOZOS` isn't used yet; it's there so shared code can later tell whether it's built into the boot loader or the OS.
+
+### Building Hello World (6.2.11)
+
+```sh
+cd 06/os
+make
+```
+
+This builds `kozos` (stripped, the one to send) and `kozos.elf`. No `make image`: the file is sent to kzload as an ELF file. Check it with `readelf` (values may differ slightly with your compiler):
+
+```sh
+arm-none-eabi-readelf -a kozos.elf
+```
+
+```
+  Entry point address:               0x20000101
+   :
+Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 0]                   NULL            00000000 000000 000000 00      0   0  0
+  [ 1] .text             PROGBITS        20000100 000100 000280 00  AX  0   0  4
+  [ 2] .rodata           PROGBITS        20000380 000380 00003e 00   A  0   0  4
+  [ 3] .bss              NOBITS          200003be 0003be 000020 00  WA  0   0  1
+   :
+Program Headers:
+  Type           Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align
+  LOAD           0x000000 0x20000000 0x20000000 0x003be 0x003de RWE 0x1000
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .text .rodata .bss
+```
+
+- **Entry point:** `0x20000101`, in RAM (`start` at `0x20000100` + the Thumb bit).
+- **Sections:** all at `0x200001xx`–`0x200003xx`, in RAM.
+- **Segments:** VA = PA, in RAM.
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| Segments | 2 (code, then `.data` + `.bss`) | 1 (`.text`, `.rodata`, `.bss`) |
+| First segment | Offset 0, includes the ELF header | Offset 0, includes the ELF header (VA `0x20000000`) |
+| `.data` | Yes | None: this `main.c` has no initialized static variables |
+| Flg | `R E`, then `RW` | `RWE` (everything in one segment) |
+
+With no `.data`, `.bss` fits in the same page, so the linker puts everything in one segment. `FileSiz` (`0x3be`) and `MemSiz` (`0x3de`) still differ by the 32-byte `buf` in `.bss`.
+
+## Running the Program (Section 6.3)
+
+Build and write the step 6 boot loader as usual:
+
+```sh
+cd 06/bootload
+make
+make image
+make write
+```
+
+Hold BOOTSEL while plugging in USB before `make write`.
+
+Connect with minicom, run `load`, and send `06/os/kozos` (Ctrl-A, S, xmodem). Then run `run`:
+
+```
+kzload (kozos boot loader) started.
+kzload> load
+
+XMODEM receive succeeded.
+kzload> run
+starting from entry point: 20000101
+Hello World!
+> echo aaa
+ aaa
+>
+```
+
+`Hello World!` comes from the program in RAM, and `echo` works, so the boot loader loaded the program and handed over control. The space before `aaa` is there because `echo` prints everything after the four letters `echo`, including the space.
+
+- **Send `kozos` from `06/os`,** not `kzload.elf`. kzload's segments are in flash, and `run` would try to copy them there.
+- **`exit`** returns from `main()` into the infinite loop in `startup.s`. To start over, reset the board (connect RUN to GND, or unplug and replug USB) and load again: RAM loses the program when the power is off.
+
+## How a CPU Works (Section 6.4)
+
+This builds on the logic circuits from step 5. The parts there (registers built from flip-flops, adders, comparators, multiplexers) are enough to build a CPU.
+
+Take the book's sample instruction from step 4: opcode `0x03` means "add the registers named by operands 2 and 3, store the result in the register named by operand 1". So `03 03 01 02` means `r3 = r1 + r2`.
+
+| What has to happen | Circuit used |
+|---|---|
+| Pick the two input registers (operands 2 and 3) | Multiplexers in front of the adder's two inputs |
+| Add them | Adder |
+| Write the result to the right register (operand 1) | Comparators on operand 1 drive each register's chip select |
+| Do this only for opcode `0x03` | Another comparator on the opcode, ANDed with the write enable |
+
+The circuit that decodes instructions and selects which circuits work is the CPU's **core**. The core decides the instruction set; the other way around, a core is designed to follow its instruction set. An embedded CPU chip combines a core with peripheral I/O controllers called **peripherals**.
+
+This is exactly what the RP2350 is: Arm Cortex-M33 cores (and Hazard3 RISC-V cores) plus peripherals such as the UART, GPIO, and timers. Other chips with a Cortex-M33 core run the same Thumb instructions; what differs is the peripherals. That's why porting this OS from the H8 mostly changed the parts that touch peripherals (`board.c`, `serial.c`) and the CPU-specific bits (`startup.s`, `vector.c`).
+
+## Summary
+
+The basic boot loader is done: it downloads a program over serial and runs it. That completes Part 1 of the book. Part 2 extends this "Hello World" into an embedded OS, with interrupts, threads, and memory management.
