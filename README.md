@@ -3152,3 +3152,251 @@ This is exactly what the RP2350 is: Arm Cortex-M33 cores (and Hazard3 RISC-V cor
 ## Summary
 
 The basic boot loader is done: it downloads a program over serial and runs it. That completes Part 1 of the book. Part 2 extends this "Hello World" into an embedded OS, with interrupts, threads, and memory management.
+
+# Step 7: Interrupts
+
+## Interrupt Handling (Section 7.1)
+
+Until now, `serial_recv_byte()` waited for a character in a busy loop (**polling**). With an interrupt, the CPU does other work (or sleeps), and when a character arrives, the serial controller signals the CPU. The CPU stops what it is doing, runs an **interrupt handler**, and then returns to the interrupted code.
+
+The key points, which apply to every CPU:
+
+- The handler's address is registered in the **interrupt vector table**.
+- On an interrupt, the CPU saves the PC and status register automatically, then jumps to the handler.
+- The handler saves the other registers it may change (**entry**), does its work, restores them, and returns (**exit**).
+- The handler must **clear the interrupt cause** (for example, read the received byte). Otherwise the interrupt fires again right after returning, forever.
+
+## H8/3069F vs Cortex-M33 (Section 7.2)
+
+This is where the two CPUs differ most:
+
+| | Book (H8/3069F) | Pico 2 H (Cortex-M33) |
+|---|---|---|
+| Vector table | 64 entries at `0x000000` (fixed) | 16 system entries + 52 IRQs, at the address in **VTOR** |
+| Serial receive | SCI1 RXI1 (vector 57) | UART0 IRQ 33 (vector 16 + 33 = 49) |
+| System call | `trapa` instruction (vectors 8–11) | `svc` instruction (SVCall, vector 11) |
+| Errors | — | HardFault and other fault vectors (3–7) |
+| Interrupt controller | Built-in, not used by the book | **NVIC**: each IRQ must be enabled here too |
+| Saved automatically | PC and CCR (4 bytes) | r0–r3, r12, lr, pc, xPSR (32 bytes) |
+| Disable / enable | `orc.b #0xc0,ccr` / `andc.b #0x3f,ccr` | `cpsid i` / `cpsie i` (PRIMASK) |
+| Return from interrupt | `rte` | `bx lr` (lr holds a special **EXC_RETURN** value) |
+| Sleep | `sleep` | `wfi` (wait for interrupt) |
+
+- **Two switches for a peripheral interrupt:** The UART's own mask register (UARTIMSC) and the NVIC both have to let the IRQ through. On the H8, the SCI's SCR bits are enough.
+- **Cortex-M saves more:** The CPU pushes the registers that a C function may change (AAPCS caller-saved registers), so a handler could even be a plain C function. Like the book, this port still saves the remaining registers (r4–r11) in assembly, so every register is on the stack. Later steps need this to switch threads.
+
+## Implementing Interrupt Handlers in the Boot Loader (Section 7.3)
+
+### Software interrupt vectors (7.3.1)
+
+The CPU vector table is in flash, written together with kzload, so the OS can't change it. The book uses two stages:
+
+1. The CPU vector table points to handlers in kzload.
+2. The OS writes the address of its own handler into RAM: the **software interrupt vectors**.
+3. kzload's handler looks up the software vector and calls the OS handler.
+
+Only three types are defined:
+
+| Type | Value | CPU vectors (Pico 2 H) |
+|---|---|---|
+| `SOFTVEC_TYPE_SOFTERR` (software error) | 0 | HardFault, MemManage, BusFault, UsageFault, SecureFault |
+| `SOFTVEC_TYPE_SYSCALL` (system call) | 1 | SVCall |
+| `SOFTVEC_TYPE_SERINTR` (serial interrupt) | 2 | UART0 (IRQ 33), UART1 (IRQ 34) |
+
+The error and system call types aren't used until the next step.
+
+| | Files |
+|---|---|
+| Boot loader: added | [`intr.h`](07/bootload/intr.h), [`intr.S`](07/bootload/intr.S): interrupt entry and exit<br>[`interrupt.h`](07/bootload/interrupt.h), [`interrupt.c`](07/bootload/interrupt.c): software interrupt vectors |
+| Boot loader: changed | [`ld.scr`](07/bootload/ld.scr), [`vector.c`](07/bootload/vector.c), [`main.c`](07/bootload/main.c), [`Makefile`](07/bootload/Makefile)<br>Pico additions: [`board.c`](07/bootload/board.c) (VTOR), [`rp2350.h`](07/bootload/rp2350.h) (VTOR, NVIC, IRQ numbers) |
+| OS: added | `intr.h`, `interrupt.h`, `interrupt.c`, `rp2350.h`: same as the boot loader |
+| OS: changed | [`ld.scr`](07/os/ld.scr), [`serial.h`](07/os/serial.h), [`serial.c`](07/os/serial.c), [`main.c`](07/os/main.c), [`Makefile`](07/os/Makefile) |
+
+### Linker script (7.3.2)
+
+The software vectors go at the start of SRAM, like the book (16 entries × 4 bytes):
+
+```ld
+	vectors(r)	: o = 0x10000000, l = 0x000200 /* top of flash */
+	rom(rx)		: o = 0x10000200, l = 0x3ffe00
+
+	ramall(rwx)	: o = 0x20000000, l = 0x082000 /* 520KB (SRAM) */
+	softvec(rw)	: o = 0x20000000, l = 0x000040 /* top of SRAM */
+	   :
+	.softvec : {
+		softvec = . ;
+	} > softvec
+```
+
+- **`vectors` grows to 512 bytes:** The full table is 68 entries (272 bytes) plus the IMAGE_DEF block, so `rom` now starts at `0x10000200`. VTOR also needs the table aligned to a power of two at least as large as the table, and `0x10000000` is.
+
+### Interrupt entry and exit (7.3.3)
+
+[`intr.h`](07/bootload/intr.h) defines the three types as plain `#define`s, because `intr.S` includes it too. The `.S` extension (capital S) tells gcc to run the C preprocessor first, so `#include` and `#define` work in assembly; `.s` files are assembled as is.
+
+```asm
+	.macro	INTR_ENTRY_EXIT type
+	push	{r4-r12, lr}	/* Save the registers the CPU didn't save */
+	mov	r1, sp		/* 2nd argument: stack pointer */
+	movs	r0, #\type	/* 1st argument: software interrupt vector type */
+	bl	interrupt	/* Call interrupt() in interrupt.c */
+	pop	{r4-r12, lr}	/* Restore the registers */
+	bx	lr		/* Return from the exception (lr = EXC_RETURN) */
+	.endm
+
+intr_serintr:			/* Serial interrupt */
+	INTR_ENTRY_EXIT SOFTVEC_TYPE_SERINTR
+```
+
+| | Book (H8) | Pico 2 H |
+|---|---|---|
+| Registers saved here | er0–er6 (one `mov.l` each) | r4–r11 in one `push` (r0–r3, r12 already saved by the CPU) |
+| `lr` | — | Saved, because `bl interrupt` overwrites it and it holds EXC_RETURN |
+| Arguments | `r0` = type, `er1` = SP | `r0` = type, `r1` = SP (AAPCS) |
+| Return | `rte` | `bx lr` |
+
+- **Why r12 is pushed again:** It's already in the CPU's frame, but pushing 10 registers (40 bytes) keeps the stack 8-byte aligned, as the Arm ABI requires when calling a C function.
+- **The three handlers** are the same except for the type, so a macro generates them; the book writes each one out.
+
+### Calling the handler (7.3.4)
+
+[`interrupt.h`](07/bootload/interrupt.h):
+
+```c
+extern char softvec[];
+#define SOFTVEC_ADDR (softvec)
+
+typedef short softvec_type_t;
+typedef void (*softvec_handler_t)(softvec_type_t type, unsigned long sp);
+
+#define SOFTVECS ((softvec_handler_t *)SOFTVEC_ADDR)
+
+#define INTR_ENABLE  __asm__ volatile ("cpsie i" ::: "memory")
+#define INTR_DISABLE __asm__ volatile ("cpsid i" ::: "memory")
+```
+
+[`interrupt.c`](07/bootload/interrupt.c) is the same as the book: `softvec_init()` clears all entries, `softvec_setintr()` sets one, and `interrupt()` (called from `intr.S`) calls the handler for the type, if one is set.
+
+- **`softvec[]` instead of `softvec`:** Declaring the linker symbol as an array of unknown size stops newer gcc from warning that `SOFTVECS[1]` is "outside the bounds" of a one-byte `char`.
+- **Disabling interrupts is one instruction:** `cpsid i` sets PRIMASK atomically, like `orc.b` on the H8. The `"memory"` clobber keeps the compiler from moving memory accesses across it.
+
+### Setting the handlers (7.3.5)
+
+[`vector.c`](07/bootload/vector.c) now fills in the whole table:
+
+```c
+  intr_softerr,            /*  3: HardFault */
+  intr_softerr,            /*  4: MemManage */
+     :
+  intr_syscall,            /* 11: SVCall (svc instruction) */
+     :
+  intr_serintr,            /* IRQ 33: UART0 */
+  intr_serintr,            /* IRQ 34: UART1 */
+```
+
+[`board.c`](07/bootload/board.c) points **VTOR** (Vector Table Offset Register) at this table. On the H8, the table position is fixed; on Cortex-M, VTOR says where it is:
+
+```c
+  REG32(SCB_VTOR) = (uint32)vectors;
+```
+
+[`main.c`](07/bootload/main.c) calls `softvec_init()` in `init()`, and disables interrupts first thing in `main()` with `INTR_DISABLE`. The [`Makefile`](07/bootload/Makefile) adds `intr.o` and `interrupt.o`, and a `.S.o` rule.
+
+### OS changes (7.3.6–7.3.7)
+
+The OS uses the same `intr.h`, `interrupt.h`, and `interrupt.c`, and its [`ld.scr`](07/os/ld.scr) defines the same `softvec` region:
+
+```ld
+	softvec(rw)	: o = 0x20000000, l = 0x000040 /* top of SRAM */
+	ram(rwx)	: o = 0x20001100, l = 0x05ef00 /* up to the kzload buffer */
+```
+
+- **`ram` moves to `0x20001100` (Pico only):** In step 6, the first segment (with the ELF header) was loaded at `0x20000000`, which would now overwrite the software vectors. Starting `.text` in the next 4KB page moves the whole segment to `0x20001000`. In the book, the H8's segment already starts after `softvec`.
+
+### Serial receive interrupt (7.3.8)
+
+[`serial.c`](07/os/serial.c) adds six functions (`serial_intr_is_send_enable()`, `serial_intr_send_enable()`, `serial_intr_send_disable()`, and the same three for receive):
+
+| | Book (H8 SCI) | Pico 2 H (RP2350 UART) |
+|---|---|---|
+| Receive interrupt on | SCR.RIE = 1 | UARTIMSC.RXIM + RTIM = 1, and the IRQ enabled in the NVIC |
+| Send interrupt on | SCR.TIE = 1 | UARTIMSC.TXIM = 1, and the IRQ enabled in the NVIC |
+
+```c
+void serial_intr_recv_enable(int index)
+{
+  volatile struct rp2350_uart *uart = regs[index].uart;
+  /* RXIM fires at the FIFO level; RTIM fires for fewer characters after a short pause */
+  uart->imsc |= UART_IMSC_RXIM | UART_IMSC_RTIM;
+  nvic_enable(regs[index].irq);
+}
+```
+
+- **RTIM (receive timeout):** With the FIFO on, RXIM only fires when the FIFO reaches its trigger level (half full by default). RTIM fires when characters are waiting and nothing more has arrived for 32 bit periods, so a single typed character also raises an interrupt.
+- **Clearing the cause:** Reading the byte from UARTDR clears the receive interrupt, so `getc()` in the handler does it. If more characters are waiting, the interrupt fires again and the handler reads the next one.
+
+### Interrupt-driven main.c (7.3.9)
+
+[`main.c`](07/os/main.c) no longer calls `gets()` in a loop. The handler `intr()` reads one character per interrupt, buffers it, and runs the command when Enter arrives:
+
+```c
+int main(void)
+{
+  INTR_DISABLE; /* Disable interrupts */
+
+  puts("kozos boot succeed!\n");
+
+  softvec_setintr(SOFTVEC_TYPE_SERINTR, intr);
+  serial_intr_recv_enable(SERIAL_DEFAULT_DEVICE);
+
+  puts("> ");
+
+  INTR_ENABLE; /* Enable interrupts */
+  while (1) {
+    __asm__ volatile ("wfi"); /* Sleep until an interrupt */
+  }
+
+  return 0;
+}
+```
+
+- **Set up with interrupts off, then enable:** If an interrupt came before the handler was registered, it would go nowhere. kzload already starts the OS with interrupts off, so the first `INTR_DISABLE` is just a safeguard, as in the book.
+- **`wfi`:** The CPU stops and waits; an interrupt wakes it, the handler runs, and the loop calls `wfi` again. This is **interrupt-driven** (or event-driven) operation, and it uses less power than a busy loop.
+- **`exit`** isn't implemented in this version, the same as the book.
+
+The OS [`Makefile`](07/os/Makefile) adds `interrupt.o` and a `.S.o` rule.
+
+## Running the Program (Section 7.4)
+
+Build both, write kzload, and load the OS as in step 6:
+
+```sh
+cd 07/bootload
+make
+make image
+make write
+```
+
+Hold BOOTSEL while plugging in USB before `make write`. Then build the OS:
+
+```sh
+cd ../os
+make
+```
+
+In minicom, run `load`, send `07/os/kozos`, then `run`:
+
+```
+kzload> run
+starting from entry point: 20001101
+kozos boot succeed!
+> echo test
+ test
+>
+```
+
+The entry point is now `0x20001101` because `ram` moved (see 7.3.6).
+
+## Summary
+
+Interrupts now work: kzload's vector table sends exceptions and the UART IRQ to `intr.S`, which calls the handler the OS registered in the software interrupt vectors. The boot loader is now almost finished; the next step starts the OS itself, beginning with threads.
