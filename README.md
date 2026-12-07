@@ -3936,3 +3936,83 @@ test11_2 EXIT.
 ## Summary
 
 Threads can now exchange messages and synchronize with each other. With inter-task communication, heavy services can be moved out of the kernel into system tasks (a **microkernel**), instead of putting everything in the kernel (a **monolithic kernel**).
+
+# Step 12: External Interrupts
+
+## Interrupts and Threads (12.1)
+
+- **Keep interrupt handlers short.** In step 7 the command was handled inside the serial interrupt handler. Heavy work there blocks every other interrupt. A better design: the receive handler only takes the character and passes it to a thread, and the thread handles the command.
+- **Send interrupt.** `serial_send_byte()` busy-waits until the UART can take the next character. Instead, a thread can put a string into a send buffer and send only the first character. Each time a character has been sent, a send interrupt comes and the handler sends the next one. Meanwhile other threads run, or the idle thread sleeps.
+- **Non-task context.** An interrupt handler has no TCB, so it has nowhere to save a context. It cannot sleep, and it must not make system calls (a system call is itself an interrupt, and KOZOS does not support nested interrupts).
+- **Service calls.** For handlers, KOZOS adds **service calls**: `kx_wakeup()`, `kx_kmalloc()`, `kx_kmfree()` and `kx_send()`. They do the same work as the `kz_` system calls, but as plain function calls. They are allowed only for services that never wait, so there is no `kx_recv()`. Threads must not use them.
+- **Exclusion.** The send buffer is used both by the console driver thread and by the send interrupt, so the thread disables interrupts while it changes the buffer.
+- **Interrupt management.** The new system call `kz_setintr()` lets a thread register its own interrupt handler. With CPU time (threads), memory, and I/O (device-driver threads and interrupt handling) managed, KOZOS can now be called an OS.
+
+## Book vs Pico 2 H
+
+| | Book (H8/3069F) | Pico 2 H (RP2350) |
+|---|---|---|
+| Send interrupt | fires each time the SCI's one-character buffer becomes empty | the PL011 FIFO is **turned off** in `serial_init()`, so the UART behaves the same way |
+| `long dummy[3]` in `struct consreg` | makes the size a power of two (avoids `__mulsi3`) | not needed |
+| `int` in `struct consreg` | 2 bytes (2 bytes of padding after `index`) | 4 bytes (no padding) |
+
+- **Why the FIFO is turned off.** With the FIFO on, the PL011 send interrupt fires only when the FIFO level crosses its trigger level (half full). Sending one character at a time never fills the FIFO that far, so the interrupt might never come. With the FIFO off, the UART holds one character, and the send interrupt fires once that character has been sent, as on the H8.
+- **Same priority, no nesting.** On Cortex-M, exceptions with the same priority cannot interrupt each other. All the UART IRQs and SVC are left at the default priority 0, so the OS still runs without being interrupted, as in the book.
+
+## Changes
+
+| | Files |
+|---|---|
+| New | [`consdrv.h`](12/os/consdrv.h), [`consdrv.c`](12/os/consdrv.c): console driver thread<br>[`command.c`](12/os/command.c): command thread |
+| Modified | [`defines.h`](12/os/defines.h), [`syscall.h`](12/os/syscall.h), [`syscall.c`](12/os/syscall.c), [`kozos.h`](12/os/kozos.h), [`kozos.c`](12/os/kozos.c), [`main.c`](12/os/main.c), [`Makefile`](12/os/Makefile)<br>Pico 2 H only: [`serial.c`](12/os/serial.c) (FIFO off) |
+| Removed | `test11_1.c`, `test11_2.c` (no longer built) |
+
+### Message IDs, system calls and service calls (12.2.1–12.2.3)
+
+- [`defines.h`](12/os/defines.h): `MSGBOX_ID_CONSINPUT` (handler → command thread, one line of input) and `MSGBOX_ID_CONSOUTPUT` (threads → console driver, requests).
+- [`syscall.h`](12/os/syscall.h), [`syscall.c`](12/os/syscall.c): `kz_setintr()`, and the service calls `kx_wakeup()`, `kx_kmalloc()`, `kx_kmfree()`, `kx_send()`, which call `kz_srvcall()` instead of `kz_syscall()`.
+- [`kozos.c`](12/os/kozos.c):
+  - `setintr()` becomes `thread_setintr()`, the system call function. It also calls `putcurrent()`, so the calling thread keeps running.
+  - `srvcall_proc()` sets `current = NULL` and calls `call_functions()`. In a handler, `current` is the interrupted thread, which has nothing to do with the call. `thread_intr()` schedules after the handler and sets `current` again.
+  - `kz_srvcall()` just calls `srvcall_proc()`: a service call is a plain function call.
+
+### Console driver thread (12.2.4–12.2.8)
+
+[`consdrv.c`](12/os/consdrv.c) receives requests in `MSGBOX_ID_CONSOUTPUT`. The first character of each request is the console number; the second is the command:
+
+| Command | Meaning |
+|---|---|
+| `u` (`CONSDRV_CMD_USE`) | Start using the console: allocate the buffers, initialize the UART, enable the receive interrupt |
+| `w` (`CONSDRV_CMD_WRITE`) | Write the rest of the message to the console |
+
+- `send_string()` copies the string into the send buffer (`\n` → `\r\n`), enables the send interrupt and sends the first character with `send_char()`. The send interrupt sends the rest.
+- `consdrv_intr()` is registered with `kz_setintr(SOFTVEC_TYPE_SERINTR, ...)`. On receive, it echoes the character and stores it. On Enter, it copies the line into memory from `kx_kmalloc()` and sends it with `kx_send()`. On send, it sends the next character, or disables the send interrupt when the buffer is empty.
+- The thread calls `send_string()` between `INTR_DISABLE` and `INTR_ENABLE`, so the send interrupt cannot run `send_char()` while the buffer is being changed.
+
+### Command thread (12.2.9)
+
+[`command.c`](12/os/command.c) sends `u` with `send_use()`. Then it loops: it prints `command> ` with `send_write()`, waits for a line with `kz_recv(MSGBOX_ID_CONSINPUT, ...)`, and handles `echo`.
+
+Memory is allocated by the sender and freed by the receiver: lines from `kx_kmalloc()` in the handler are freed by the command thread, and requests from `send_write()` are freed by the console driver.
+
+[`main.c`](12/os/main.c) starts `consdrv` (priority 1, stack 0x200) and `command` (priority 8, stack 0x200). In the [`Makefile`](12/os/Makefile), use `kozos.o syscall.o memory.o consdrv.o command.o`.
+
+## Running the Program (12.3)
+
+```sh
+cd 12/os
+make
+```
+
+```
+kzload> run
+starting from entry point: 20001101
+kozos boot succeed!
+command> echo aaa
+ aaa
+command>
+```
+
+## Summary
+
+KOZOS is complete. The console driver thread is a system task, the command thread is a user task, and they talk through messages. Interrupts drive the threads, and the idle thread puts the CPU to sleep when there is nothing to do. It is small, but it has the structure of a real embedded system built on an OS.
