@@ -31,6 +31,30 @@ Thanks to **XIP (Execute In Place)**, code runs directly from flash without bein
 - **OS:** Received over XMODEM as an ELF file, then loaded into SRAM from `0x2000_0000` and executed.
 - **SRAM layout (from step 4 onward):** kzload keeps its own variables and stack near the end of SRAM so they don't overlap the OS load area, the same idea as the RAM split in the book's linker script (`ld.scr`).
 
+# Hardware Test Status
+
+All steps were run on a Raspberry Pi Pico 2 H, built with Arm GNU Toolchain 15.3.rel2 on macOS, with a CH340 USB-serial adapter and minicom 2.11.1.
+
+| Step | Result |
+|---|---|
+| 1–6 | Output matches the README |
+| 7 | Works. The first command after `run` may print `unknown.` (see [Known issues](#known-issues)) |
+| 8–11 | Output matches the README (step 10: addresses differ by toolchain, offsets match) |
+| 12 | Works (`echo` and `unknown.` through the console driver and command threads). Part of the boot message is lost (see [Known issues](#known-issues)) |
+
+## Known issues
+
+- **First command after `run` may be `unknown.` (step 7):** a stray byte left in the UART receive FIFO is added to the front of the first command line. Type the command again and it works. Step 12 does not have this problem, because the console driver's `serial_init()` turns the FIFO off, which also empties it.
+- **Step 12 prints `kozos bootcommand>`:** `kozos boot succeed!` is still in the UART transmit FIFO when the console driver calls `serial_init()`, which stops the UART and turns the FIFO off, so the rest of the message is thrown away. The OS works normally after that.
+
+# Practical Notes for macOS
+
+- **Find the adapter:** `ls /dev/cu.*`. A CH340 adapter appears as `/dev/cu.usbserial-1110` or similar. If nothing appears, check that macOS sees the adapter with `ioreg -p IOUSB -l -w0 | grep -E '"USB Product Name"|"idVendor"'` (CH340 = idVendor `6790`).
+- **minicom command key is Meta, not Ctrl-A:** Homebrew's minicom shows `Meta-Z for help`. Press **esc**, release it, then press the command letter: **esc, S** to send a file, **esc, X** to quit, **esc, O** for settings.
+- **Two terminal windows:** keep minicom open in one window and run `make` in the other. Open minicom *before* `make write`, so the first messages are not missed.
+- **Reset without reflashing:** unplug and replug the Pico's micro-USB cable without pressing BOOTSEL. Keep the USB-serial adapter plugged in, so minicom stays connected.
+- **If minicom says the device is locked** after a terminal was closed without quitting minicom: `rm -f /opt/homebrew/Cellar/minicom/2.11.1/var/LCK..cu.usbserial-1110` (adjust the version and device name).
+
 # Board Overview: H8/3069F LAN Board vs. Raspberry Pi Pico 2 H
 
 This page compares the original board and the target board, and shows how their parts correspond.
@@ -592,7 +616,7 @@ make image
 | GP1 (pin 2, RX) | TX |
 | GND (pin 3) | GND |
 
-4. Find your adapter with `ls /dev/cu.usb*`, then open a terminal. You should see `Hello World!`.
+4. Find your adapter with `ls /dev/cu.*` (for example, `/dev/cu.usbserial-1110` for a CH340 adapter), then open a terminal. You should see `Hello World!`. See [Practical Notes for macOS](#practical-notes-for-macos) if nothing appears.
 
 ```sh
 minicom -D /dev/cu.usbserial-XXXX -b 115200
@@ -2088,12 +2112,14 @@ The book covers cu, minicom, Kermit, HyperTerminal, and TeraTerm. On macOS, this
 
 1. Run `minicom -s` to open the setup menu.
    - **Serial port setup:** set both hardware and software flow control to **No**.
-   - **File transfer protocols:** the `xmodem` entry runs `sx`. If you only have `lsx` (see 4.4.1), change it to `lsx -vv`.
+   - **File transfer protocols:** the upload `xmodem` entry (U) runs `sx`. If you only have `lsx` (see 4.4.1), change it to `lsx -vv`. Setting **Use filename selection window** to **No** lets you type the file name directly.
    - Save and exit.
 2. Connect with `minicom -D /dev/cu.usbserial-XXXX -b 115200` and type `load` at the prompt.
-3. Press **Ctrl-A**, then **S** to open the upload menu, choose **xmodem**, and enter the file name. Typing the name (rather than browsing) is quicker; the book suggests sending `defines.h` first.
+3. Within a few seconds, press **esc**, then **S** to open the upload menu (Homebrew's minicom uses Meta, not Ctrl-A), choose **xmodem**, and enter the full path of the file. The book suggests sending `defines.h` first.
 
 If it works, kzload prints `XMODEM receive succeeded.`; if not, `XMODEM receive error!`.
+
+- **Type `load` first.** If the transfer starts while kzload is still at the prompt, `gets()` echoes the data back, and the sender shows `Got 01 for sector ACK` (it received its own SOH byte). Cancel with Ctrl-C, reset the board, and try again in the right order.
 
 The book runs minicom as the superuser; on macOS this isn't needed to use the serial port.
 
@@ -2638,7 +2664,7 @@ make write
 
 Hold BOOTSEL while plugging in USB before `make write`.
 
-Connect with minicom, run `load`, and send `04/bootload/kzload.elf` (Ctrl-A, S, xmodem). If the step 4 folder has no `kzload.elf`, run `make` in `04/bootload` first. Use `kzload.elf`, not the stripped `kzload`.
+Connect with minicom, run `load`, and send `04/bootload/kzload.elf` (esc, S, xmodem). If the step 4 folder has no `kzload.elf`, run `make` in `04/bootload` first. Use `kzload.elf`, not the stripped `kzload`.
 
 ```
 kzload (kozos boot loader) started.
@@ -3112,7 +3138,7 @@ make write
 
 Hold BOOTSEL while plugging in USB before `make write`.
 
-Connect with minicom, run `load`, and send `06/os/kozos` (Ctrl-A, S, xmodem). Then run `run`:
+Connect with minicom, run `load`, and send `06/os/kozos` (esc, S, xmodem). Then run `run`:
 
 ```
 kzload (kozos boot loader) started.
@@ -3396,6 +3422,8 @@ kozos boot succeed!
 ```
 
 The entry point is now `0x20001101` because `ram` moved (see 7.3.6).
+
+On hardware, the first command after `run` may print `unknown.`: a stray byte left in the receive FIFO is added to the front of the line. Type it again and `echo` works (see [Known issues](#known-issues)).
 
 ## Summary
 
@@ -3714,7 +3742,7 @@ The code is the same as the book. Only the linker symbol name is different:
 |---|---|---|
 | Symbol for the free area | `_freearea` | `freearea` (no `_`, see step 8) |
 | `sizeof(kzmem_block)` | 8 | 8 (pointer 4 + `int` 4), so the usable sizes are 8, 24 and 56 bytes as in the book |
-| Pool start | `0x00ffd1a8` | `0x20001ca8` (in my build) |
+| Pool start | `0x00ffd1a8` | `0x20001c88` (Arm GNU Toolchain 15.3.rel2) |
 
 `freearea` is placed after `.bss`, so it is not part of the ELF file, and kzload does not clear it. That is fine, because `kzmem_init()` writes every block header.
 
@@ -3780,25 +3808,25 @@ First find where the pool starts:
 arm-none-eabi-nm kozos.elf | grep freearea
 ```
 
-In my build this gives `20001ca8`, and the output is:
+With Arm GNU Toolchain 15.3.rel2 this gives `20001c88`, and the output on hardware is:
 
 ```
 kzload> run
 starting from entry point: 20001101
 kozos boot succeed!
 test10_1 started.
-20001cb0 aaa
-20001cc0 bbb
-20001cc0 aaaaaaa
-20001cb0 bbbbbbb
-20001d30 aaaaaaaaaaa
-20001d50 bbbbbbbbbbb
+20001c90 aaa
+20001ca0 bbb
+20001ca0 aaaaaaa
+20001c90 bbbbbbb
+20001d10 aaaaaaaaaaa
+20001d30 bbbbbbbbbbb
    :
-20001e30 aaaaaaaaaaaaaaaaaaaaaaaaaaa
-20001e70 bbbbbbbbbbbbbbbbbbbbbbbbbbb
+20001e10 aaaaaaaaaaaaaaaaaaaaaaaaaaa
+20001e50 bbbbbbbbbbbbbbbbbbbbbbbbbbb
    :
-20001e70 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-20001e30 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+20001e50 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+20001e10 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 test10_1 exit.
 test10_1 EXIT.
 ```
@@ -4004,12 +4032,21 @@ cd 12/os
 make
 ```
 
+On hardware the boot message is cut short:
+
 ```
 kzload> run
 starting from entry point: 20001101
-kozos boot succeed!
+kozos bootcommand>
+```
+
+`command>` is printed by the console driver through the send interrupt, so interrupt-driven output works. The rest of `kozos boot succeed!` is lost because the console driver re-initializes the UART while the message is still in the transmit FIFO (see [Known issues](#known-issues)). Commands work as in the book:
+
+```
 command> echo aaa
  aaa
+command> hello
+unknown.
 command>
 ```
 
