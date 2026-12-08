@@ -33,6 +33,8 @@ Thanks to **XIP (Execute In Place)**, code runs directly from flash without bein
 
 # Hardware Test Status
 
+<img width="1570" height="1042" alt="S__5324829" src="https://github.com/user-attachments/assets/ee53ed36-c4f7-4b42-8697-8a724160e9bc" />
+
 All steps were run on a Raspberry Pi Pico 2 H, built with Arm GNU Toolchain 15.3.rel2 on macOS, with a CH340 USB-serial adapter and minicom 2.11.1.
 
 | Step | Result |
